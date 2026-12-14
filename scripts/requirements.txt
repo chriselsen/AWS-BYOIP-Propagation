@@ -1,2 +1,2 @@
-requests>=2.31
-matplotlib>=3.8
+requests==2.34.2
+matplotlib==3.11.2

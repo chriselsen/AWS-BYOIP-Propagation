@@ -41,22 +41,27 @@ def lambda_handler(event, context):
             )
         else:
             response = []
-    except Exception as error:
-        return {
-            'statusCode': 500,
-            'body': traceback.format_exc()
-        }    
+    except Exception:
+        # Re-raise so that the invocation is counted as failed (Errors metric, alarms, async retries).
+        print(traceback.format_exc())
+        raise
     
     ts = round(time.time(), 2)
+    # Default to the requested action, so an unexpected state returned by the API cannot leave
+    # "status" unset. Only an unknown action (e.g. a test event) results in "Unknown".
+    status = event["action"] if event["action"] in ("advertise", "withdraw") else "Unknown"
     try:
-        if response["ByoipCidr"]["State"] == "advertised":
+        state = response["ByoipCidr"]["State"]
+        if state == "advertised":
             status = "advertise"
-        elif response["ByoipCidr"]["State"] == "provisioned":
+        elif state == "provisioned":
             status = "withdraw"
-    except:
-        status = "Unknown"
+        else:
+            print("Unexpected state returned by the API: " + str(state))
+    except (KeyError, TypeError):
+        pass
     
-    results_str = "aws-region: " + runtime_region + "<br>action: " + status + "<br>prefix: " + CIDR + "<br>asn: " + ASN + "<br>date: " + datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC') + "<br>timestamp: " + str(ts)
+    results_str = "aws-region: " + runtime_region + "<br>action: " + status + "<br>prefix: " + CIDR + "<br>asn: " + ASN + "<br>date: " + datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC') + "<br>timestamp: " + str(ts)
     s3 = boto3.resource('s3')
     object = s3.Object(BUCKET, FILE)
     object.put(Body=results_str, ContentType='text/html')

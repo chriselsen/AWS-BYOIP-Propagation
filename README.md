@@ -37,6 +37,25 @@ On uneven hours (UTC) the event action of "withdraw" causes the CIDR to be withd
 As EventBridge triggered Lambda scripts run with a slight random delay of a few seconds, the exact timestamp of the last run
 can be determined here: https://byoip.as213151.net/us-east-1.html
 
+The Lambda is invoked by two EventBridge rules, one for even and one for odd hours. The payload of the rule must contain `action` (`advertise` or `withdraw`). The optional keys `CIDR`, `ASN`, `BUCKET` and `FILE` override the defaults (`2602:fb2a:ff::/48`, `213151`, `byoip.as213151.net`, `us-east-1.html`).
+
+The status page above is overwritten every hour. To keep a permanent record, every scheduled run (within 5 minutes of the full hour) also writes `events/<aws-region>/<YYYY-MM-DDTHH>.json` to the same bucket, for example:
+```
+{"action": "withdraw", "prefix": "2602:fb2a:ff::/48", "asn": "213151", "region": "us-east-1", "ts": 1797224430.51}
+```
+`ts` is the Unix timestamp (in seconds) taken right after the AWS API call returned. It is the reference time (T0) for all propagation times in this repository. Manual test invocations at other times of the hour are not recorded.
+
+If the API call fails, the Lambda raises the error, so the invocation is counted as failed in CloudWatch.
+
+#### IAM role
+The Lambda runs with a dedicated execution role that can only advertise and withdraw BYOIP ranges in `us-east-1`, write the status page and the event records of that region, and write its own logs. The trust policy and the permissions are in [backend/iam](backend/iam). Replace `<ACCOUNT_ID>` in `permissions-policy.json` with your AWS account ID before using it:
+```
+sed "s/<ACCOUNT_ID>/123456789012/" backend/iam/permissions-policy.json > /tmp/policy.json
+aws iam create-role --role-name BYOIP_AdvertiseWithdraw_Lambda --assume-role-policy-document file://backend/iam/trust-policy.json
+aws iam put-role-policy --role-name BYOIP_AdvertiseWithdraw_Lambda --policy-name BYOIP_AdvertiseWithdraw_Permissions --policy-document file:///tmp/policy.json
+```
+With this role a test event can only write `us-east-1.html`, so a test invocation with another `FILE` or `BUCKET` fails with `AccessDenied`.
+
 ### Frontend
 You can run the "frontend" client - a [Python script](https://github.com/chriselsen/AWS-BYOIP-Propagation/blob/main/scripts/ripe-ris-byoip-client.py) that uses the [RIPE Routing Information Service Live (RIS Live) feed](https://ris-live.ripe.net/). RIS Live is a feed that offers BGP messages in real-time. It collects information from the RIS Route Collectors (RRCs) and uses a WebSocket JSON API to monitor and detect routing events around the world.
 
@@ -90,3 +109,4 @@ You might ask: "What about IPv4 or peers that don't support IPv6?" or "Can you a
 
 * **2023-11-18:** Changed prefix to 2602:fb2a:ff::/48 and added support for [AWS BYOASN](https://docs.aws.amazon.com/vpc/latest/ipam/tutorials-byoasn.html) with the ASN 213151.
 * **2026-12-14:** Added a GitHub Actions workflow that calculates the hourly propagation times from RIPEstat and draws a graph. The Lambda now also stores every event under `events/`.
+* **2026-12-14:** Dedicated, locked-down execution role for the Lambda (see `backend/iam`). The Lambda raises API errors, so they show up as failed invocations. Added unit tests and a workflow that runs them on pull requests.

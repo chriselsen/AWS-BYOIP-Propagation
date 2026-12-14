@@ -1,0 +1,30 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AdvertiseAndWithdrawByoipCidr",
+      "Effect": "Allow",
+      "Action": ["ec2:AdvertiseByoipCidr", "ec2:WithdrawByoipCidr"],
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:RequestedRegion": "us-east-1"}}
+    },
+    {
+      "Sid": "WriteStatusPageAndEventRecords",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::byoip.as213151.net/us-east-1.html",
+        "arn:aws:s3:::byoip.as213151.net/events/us-east-1/*"
+      ]
+    },
+    {
+      "Sid": "WriteOwnLogs",
+      "Effect": "Allow",
+      "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+      "Resource": [
+        "arn:aws:logs:us-east-1:<ACCOUNT_ID>:log-group:/aws/lambda/BYOIP_AdvertiseWithdraw",
+        "arn:aws:logs:us-east-1:<ACCOUNT_ID>:log-group:/aws/lambda/BYOIP_AdvertiseWithdraw:*"
+      ]
+    }
+  ]
+}

@@ -2,13 +2,15 @@
 """
 Draw the hourly propagation graph from data/propagation.csv.
 
-  python scripts/graph.py --days 7
+  python scripts/graph.py --days 7                 # one point per event
+  python scripts/graph.py --daily --days 30        # one point per UTC day
   python scripts/graph.py --demo --out /tmp/mockup.png   # synthetic data, for layout checks only
 """
 import argparse
 import csv
 import math
 import random
+import statistics
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -124,19 +126,110 @@ def draw(rows, days, out, demo=False):
     fig.savefig(out, dpi=130, bbox_inches="tight")
 
 
+def daily_stats(rows, action):
+    """One entry per UTC day with events of this action: the median of the event medians, the fastest
+    and slowest event median, the highest 95th percentile of any event, and the number of events."""
+    by_day = {}
+    for r in rows:
+        if r["action"] == action:
+            by_day.setdefault(r["time"].date(), []).append(r)
+    stats = []
+    for day in sorted(by_day):
+        ev = by_day[day]
+        medians = [r["median"] for r in ev]
+        stats.append({
+            "day": day, "events": len(ev), "median": statistics.median(medians),
+            "lo": min(medians), "hi": max(medians), "p95": max(r["p95"] for r in ev),
+        })
+    return stats
+
+
+def daily_series(stats):
+    """Dates and value lists, with a NaN for every day without events so that lines are not drawn across gaps."""
+    xs, cols, prev = [], {k: [] for k in ("median", "lo", "hi", "p95")}, None
+    for st in stats:
+        while prev is not None and (st["day"] - prev).days > 1:
+            prev += timedelta(days=1)
+            xs.append(prev)
+            for c in cols.values():
+                c.append(math.nan)
+        xs.append(st["day"])
+        for k, c in cols.items():
+            c.append(st[k])
+        prev = st["day"]
+    return xs, cols
+
+
+def draw_daily(rows, days, out, demo=False):
+    fig, axes = plt.subplots(3, 1, figsize=(12, 9), sharex=True,
+                             gridspec_kw={"height_ratios": [3, 3, 1.1], "hspace": 0.25})
+    end = datetime.now(timezone.utc)
+    first_day = (end - timedelta(days=days)).date()
+    rows = [r for r in rows if r["time"].date() >= first_day]
+    daily_titles = {
+        "advertise": "Advertise: seconds until a RIS peer has the route, one point per UTC day",
+        "withdraw": "Withdraw: seconds until a RIS peer has dropped the route, one point per UTC day",
+    }
+    for ax, action in zip(axes[:2], ("advertise", "withdraw")):
+        stats = daily_stats(rows, action)
+        xs, c = daily_series(stats)
+        color = COLORS[action]
+        if xs:
+            ax.fill_between(xs, c["lo"], c["hi"], color=color, alpha=0.2, label="fastest to slowest event median of the day")
+            ax.plot(xs, c["median"], color=color, lw=1.6, marker="o", ms=4, label="median of the event medians")
+            ax.plot(xs, c["p95"], color=color, lw=1, ls="--", label="highest 95th percentile of any event")
+            ax.legend(loc="upper right", fontsize=8, ncol=1, frameon=False)
+        else:
+            ax.text(0.5, 0.5, "No data yet", transform=ax.transAxes, ha="center", va="center", color="#7f7f7f")
+        ax.set_title(daily_titles[action], fontsize=10, loc="left")
+        ax.set_ylabel("seconds")
+        ax.set_ylim(bottom=0, top=(ax.get_ylim()[1] * 1.3) if xs else 1)
+        ax.grid(axis="y", color="#dddddd")
+
+    ax = axes[2]
+    for action, offset in (("advertise", -0.2), ("withdraw", 0.2)):
+        st = daily_stats(rows, action)
+        ax.bar([mdates.date2num(datetime.combine(x["day"], datetime.min.time())) + offset for x in st],
+               [x["events"] for x in st], width=0.4, color=COLORS[action])
+    ax.set_ylabel("events")
+    ax.set_ylim(0, 13.5)
+    ax.set_title("Events per day (12 per action when complete, the first and the current day are partial)", fontsize=10, loc="left")
+    ax.grid(axis="y", color="#dddddd")
+
+    axes[2].set_xlim(datetime.combine(first_day, datetime.min.time()) - timedelta(days=0.6), end.replace(tzinfo=None) + timedelta(days=0.6))
+    axes[2].xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=12))
+    axes[2].xaxis.set_major_formatter(mdates.DateFormatter("%m-%d"))
+    axes[2].set_xlabel("Day (UTC)")
+
+    title = f"AWS BYOIP propagation times, daily summary of the last {days} days"
+    if demo:
+        title += "   [MOCKUP: synthetic data]"
+    fig.suptitle(title, fontsize=14, y=0.97)
+    fig.text(0.99, 0.005, f"Generated {end:%Y-%m-%d %H:%M} UTC", ha="right", fontsize=7, color="#7f7f7f")
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=130, bbox_inches="tight")
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--days", type=int, default=7)
+    p.add_argument("--days", type=int, default=None, help="days to show (default 7, or 30 with --daily)")
+    p.add_argument("--daily", action="store_true", help="one point per UTC day instead of one per event")
     p.add_argument("--csv", default=ROOT / "data" / "propagation.csv")
-    p.add_argument("--out", default=ROOT / "docs" / "hourly-propagation.png")
+    p.add_argument("--out", default=None, help="default docs/hourly-propagation.png, or docs/daily-propagation.png with --daily")
     p.add_argument("--demo", action="store_true", help="use synthetic data (mockup)")
     a = p.parse_args()
-    if a.days < 1:
+    days = a.days if a.days is not None else (30 if a.daily else 7)
+    if days < 1:
         p.error("--days must be >= 1")
+    out = a.out or ROOT / "docs" / ("daily-propagation.png" if a.daily else "hourly-propagation.png")
 
-    rows = demo_rows(a.days) if a.demo else read_rows(a.csv)
-    cutoff = datetime.now(timezone.utc) - timedelta(days=a.days)
-    draw([r for r in rows if r["time"] >= cutoff], a.days, a.out, demo=a.demo)
+    rows = demo_rows(days) if a.demo else read_rows(a.csv)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    if a.daily:
+        draw_daily(rows, days, out, demo=a.demo)
+    else:
+        draw([r for r in rows if r["time"] >= cutoff], days, out, demo=a.demo)
 
 
 if __name__ == "__main__":

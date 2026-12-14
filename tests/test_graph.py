@@ -1,6 +1,7 @@
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -25,6 +26,38 @@ class GraphSmokeTests(unittest.TestCase):
         xs, cols = graph.series(rows, "advertise")
         self.assertGreater(len(xs), len(rows))                   # NaN rows were inserted at the gap
         self.assertTrue(any(v != v for v in cols["median"]))
+
+
+def row(day, hour, action, median, p95=100.0, peers=335):
+    return {"time": datetime(2026, 12, day, hour, tzinfo=timezone.utc), "action": action, "peers": peers,
+            "min": 1.0, "p5": 2.0, "median": median, "p95": p95, "max": 999.0}
+
+
+class DailyTests(unittest.TestCase):
+    def test_daily_stats(self):
+        rows = [row(1, 0, "advertise", 10, p95=50), row(1, 2, "advertise", 30, p95=90), row(1, 4, "advertise", 20, p95=70),
+                row(1, 1, "withdraw", 500), row(2, 0, "advertise", 12)]
+        st = graph.daily_stats(rows, "advertise")
+        self.assertEqual([s["events"] for s in st], [3, 1])
+        self.assertEqual((st[0]["median"], st[0]["lo"], st[0]["hi"], st[0]["p95"]), (20, 10, 30, 90))
+        self.assertEqual(len(graph.daily_stats(rows, "withdraw")), 1)         # other action is not mixed in
+
+    def test_days_use_utc_midnight(self):
+        st = graph.daily_stats([row(1, 23, "advertise", 5), row(2, 0, "advertise", 7)], "advertise")
+        self.assertEqual([s["events"] for s in st], [1, 1])
+
+    def test_missing_days_become_nan(self):
+        st = graph.daily_stats([row(1, 0, "advertise", 10), row(4, 0, "advertise", 20)], "advertise")
+        xs, cols = graph.daily_series(st)
+        self.assertEqual(len(xs), 4)                                             # day 1, two empty days, day 4
+        self.assertEqual([v != v for v in cols["median"]], [False, True, True, False])
+
+    def test_daily_graph_renders(self):
+        for rows, demo in (([], False), (graph.demo_rows(30), True)):
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "d.png"
+                graph.draw_daily(rows, 30, out, demo=demo)
+                self.assertEqual(out.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
 
 if __name__ == "__main__":

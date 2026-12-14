@@ -32,6 +32,7 @@ import requests
 PREFIX = "2602:fb2a:ff::/48"
 ORIGIN_ASN = 213151
 EVENT_BASE = os.environ.get("EVENT_BASE", "https://byoip.as213151.net/events/")
+EVENT_REGION = os.environ.get("EVENT_REGION", "us-east-1")  # AWS region the Lambda runs in
 RIPESTAT_URL = "https://stat.ripe.net/data/bgp-updates/data.json"
 
 LAG_HOURS = 3          # do not process events younger than this (RIPEstat ingestion delay)
@@ -73,7 +74,7 @@ def http_get(url, params=None, attempts=3, ok_missing=False):
 
 def fetch_event(hour):
     """Event file for the given UTC hour, or None if the Lambda has not written one."""
-    r = http_get(f"{EVENT_BASE}{hour:%Y-%m-%dT%H}.json", ok_missing=True)
+    r = http_get(f"{EVENT_BASE}{EVENT_REGION}/{hour:%Y-%m-%dT%H}.json", ok_missing=True)
     return r.json() if r is not None else None
 
 

@@ -19,7 +19,7 @@ print("Boto Version: " + boto3.__version__)
 
 CIDR = "2602:fb2a:ff::/48"
 ASN = "213151"
-BUCKET = <my bucket name> 
+BUCKET = os.environ["BUCKET_NAME"]
 FILE = "us-east-1.html"
 
 def lambda_handler(event, context):

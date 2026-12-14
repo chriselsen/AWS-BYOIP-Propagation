@@ -124,6 +124,16 @@ class Main(unittest.TestCase):
         key = self.last.strftime(collect.TIME_FMT)
         self.assertNotIn(key, self.run_main(peers_for_last_hour=300, event_missing=True))
 
+    def test_hours_before_the_first_event_are_not_requested(self):
+        first = (datetime.now(timezone.utc) - timedelta(hours=collect.LAG_HOURS + 3)).replace(minute=0, second=0, microsecond=0)
+        asked = []
+        with mock.patch.object(collect, "FIRST_EVENT", first), \
+                mock.patch.object(collect, "BACKFILL_DAYS", 30), \
+                mock.patch.object(collect, "fetch_event", lambda hour: asked.append(hour)):
+            collect.main()
+        self.assertEqual(min(asked), first)
+        self.assertEqual(len(asked), 4)                      # first .. now - LAG_HOURS
+
     def test_stored_events_are_not_requested_again(self):
         self.run_main(peers_for_last_hour=300)
         with mock.patch.object(collect, "BACKFILL_DAYS", 1), \

@@ -2,7 +2,7 @@ name: Update propagation graph
 
 on:
   schedule:
-    - cron: "17 */6 * * *"   # off the hour mark, GitHub delays jobs started at :00
+    - cron: "17 */3 * * *"   # off the hour mark, GitHub delays jobs started at :00
   workflow_dispatch:
     inputs:
       days:

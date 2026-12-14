@@ -35,9 +35,10 @@ EVENT_BASE = os.environ.get("EVENT_BASE", "https://byoip.as213151.net/events/")
 EVENT_REGION = os.environ.get("EVENT_REGION", "us-east-1")  # AWS region the Lambda runs in
 RIPESTAT_URL = "https://stat.ripe.net/data/bgp-updates/data.json"
 
-LAG_HOURS = 6          # do not process events younger than this (RIPEstat ingestion delay)
+LAG_HOURS = 4          # do not process events younger than this (RIPEstat ingestion delay)
 MIN_PEER_RATIO = 0.5   # skip an event with fewer peers than this share of the recent median (partial data)
 BACKFILL_DAYS = 14     # how far back to look for events that are not in the CSV yet
+FIRST_EVENT = datetime(2026, 12, 14, 5, tzinfo=timezone.utc)  # first hour with an event record, nothing exists before
 WINDOW_BEFORE = 60     # seconds before T0 to request from RIPEstat
 WINDOW_AFTER = 1200    # seconds after T0 that count towards convergence (withdrawals take minutes)
 
@@ -161,7 +162,7 @@ def main():
     rows = load_rows()
     now = datetime.now(timezone.utc)
     last_hour = (now - timedelta(hours=LAG_HOURS)).replace(minute=0, second=0, microsecond=0)
-    hour = (now - timedelta(days=BACKFILL_DAYS)).replace(minute=0, second=0, microsecond=0)
+    hour = max((now - timedelta(days=BACKFILL_DAYS)).replace(minute=0, second=0, microsecond=0), FIRST_EVENT)
 
     added = errors = missing = 0
     while hour <= last_hour:

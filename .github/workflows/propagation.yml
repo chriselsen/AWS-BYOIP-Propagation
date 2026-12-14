@@ -6,8 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       days:
-        description: "Days shown in the graph"
+        description: "Days shown in the graph of single events"
         default: "7"
+      daily_days:
+        description: "Days shown in the daily summary graph"
+        default: "30"
 
 permissions:
   contents: write
@@ -22,6 +25,7 @@ jobs:
     timeout-minutes: 20
     env:
       DAYS: ${{ inputs.days || '7' }}
+      DAILY_DAYS: ${{ inputs.daily_days || '30' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -36,8 +40,10 @@ jobs:
       - name: Collect new events from RIPEstat
         run: python scripts/collect.py
 
-      - name: Draw graph
-        run: python scripts/graph.py --days "$DAYS" --out "$RUNNER_TEMP/graph/hourly-propagation.png"
+      - name: Draw graphs
+        run: |
+          python scripts/graph.py --days "$DAYS" --out "$RUNNER_TEMP/graph/hourly-propagation.png"
+          python scripts/graph.py --daily --days "$DAILY_DAYS" --out "$RUNNER_TEMP/graph/daily-propagation.png"
 
       - name: Commit data
         run: |
@@ -53,7 +59,7 @@ jobs:
 
       # The image changes on every run. To keep the history of main small it is published to
       # the branch "graphs", which always consists of one commit that is replaced on every run.
-      - name: Publish graph
+      - name: Publish graphs
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -61,6 +67,6 @@ jobs:
           git init -q -b graphs
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add hourly-propagation.png
+          git add hourly-propagation.png daily-propagation.png
           git commit -q -m "Update graph"
           git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" graphs

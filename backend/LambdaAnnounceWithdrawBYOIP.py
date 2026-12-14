@@ -7,7 +7,7 @@ As EventBridge triggered Lambda scripts run with a slight random delay, the exac
 can be determined here: https://byoip.as213151.net/us-east-1.html
 
 The EventBridge payload must contain "action" and can optionally override CIDR, ASN, BUCKET and FILE.
-Every successful run also writes events/<aws-region>/<YYYY-MM-DDTHH>.json to the bucket. These files
+Every successful scheduled run (within 5 minutes of the full hour) also writes events/<aws-region>/<YYYY-MM-DDTHH>.json to the bucket. These files
 are the permanent record of the exact timestamps and are read by scripts/collect.py.
 """
 import json
@@ -64,10 +64,13 @@ def lambda_handler(event, context):
     print(results_str.replace("<br>", "\n"))
 
     # The page above is overwritten every hour. Keep a permanent record of each event as well.
+    # Manual test invocations (more than 5 minutes away from the full hour) are not recorded,
+    # otherwise they would overwrite the record of the scheduled event of that hour.
     # A failure here must never affect the advertise/withdraw itself, so it is only logged.
-    if status in ("advertise", "withdraw"):
+    hour_mark = round(ts / 3600) * 3600
+    if status in ("advertise", "withdraw") and abs(ts - hour_mark) <= 300:
         try:
-            event_hour = datetime.fromtimestamp(round(ts / 3600) * 3600, timezone.utc)
+            event_hour = datetime.fromtimestamp(hour_mark, timezone.utc)
             s3.Object(BUCKET, "events/" + runtime_region + "/" + event_hour.strftime('%Y-%m-%dT%H') + ".json").put(
                 Body=json.dumps({"action": status, "prefix": CIDR, "asn": ASN, "region": runtime_region, "ts": ts}),
                 ContentType='application/json'

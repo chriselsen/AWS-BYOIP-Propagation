@@ -13,7 +13,7 @@ import boto3
 import time
 import os
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 
 print("Boto Version: " + boto3.__version__)
 
@@ -58,7 +58,16 @@ def lambda_handler(event, context):
     s3 = boto3.resource('s3')
     object = s3.Object(BUCKET, FILE)
     object.put(Body=results_str, ContentType='text/html')
-        
+
+    # Keep a permanent record of every event. The page above is overwritten each hour, so
+    # scripts/collect.py reads events/<YYYY-MM-DDTHH>.json to get the exact T0 of past events.
+    if status in ("advertise", "withdraw"):
+        event_hour = datetime.fromtimestamp(round(ts / 3600) * 3600, timezone.utc)
+        s3.Object(BUCKET, "events/" + event_hour.strftime('%Y-%m-%dT%H') + ".json").put(
+            Body=json.dumps({"action": status, "prefix": CIDR, "asn": ASN, "region": "us-east-1", "ts": ts}),
+            ContentType='application/json'
+        )
+
     return {
         'statusCode': 200,
         'body': status + " " + str(ts)

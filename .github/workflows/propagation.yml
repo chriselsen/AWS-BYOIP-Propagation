@@ -1,0 +1,52 @@
+name: Update propagation graph
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"   # off the hour mark, GitHub delays jobs started at :00
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Days shown in the graph"
+        default: "7"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: propagation
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DAYS: ${{ inputs.days || '7' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
+
+      - run: pip install -r scripts/requirements.txt
+
+      - name: Collect new events from RIPEstat
+        run: python scripts/collect.py
+
+      - name: Draw graph
+        run: python scripts/graph.py --days "$DAYS"
+
+      - name: Commit changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/propagation.csv docs/hourly-propagation.png
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "Update propagation data and graph [skip ci]"
+            git push
+          fi

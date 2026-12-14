@@ -62,9 +62,23 @@ Below is an example, where you can see that a majority of ASN have converged at 
 
 ![](https://raw.githubusercontent.com/chriselsen/AWS-BYOIP-Propagation/main/examples/BYOIP-Propagation-Times.png)
 
+## Hourly propagation times (last 7 days)
+The graph below is regenerated automatically by the [GitHub Actions workflow](.github/workflows/propagation.yml) every 6 hours. For every announce and withdraw event it shows the median and the 5th to 95th percentile of the time RIPE RIS peers needed to see the change. The raw per-event numbers are in [data/propagation.csv](data/propagation.csv).
+
+![](docs/hourly-propagation.png)
+
+How it works:
+1. The Lambda writes a permanent record of each event, including the exact timestamp T0, to `events/<aws-region>/<YYYY-MM-DDTHH>.json` next to the status page.
+2. [scripts/collect.py](scripts/collect.py) reads events that are not yet in the CSV and requests the BGP updates for the prefix from [RIPEstat](https://stat.ripe.net/docs/02.data-api/bgp-updates.html) for the 20 minutes after T0. RIPEstat publishes RIS data with a delay of a few hours, so events younger than 3 hours are skipped.
+3. Per RIS peer, the delay for an advertise is the first announcement after T0. For a withdraw it is the last update after T0, which has to be a withdrawal. Peers that still announce a path at the end of the window are counted as unconverged in the CSV.
+4. [scripts/graph.py](scripts/graph.py) draws the last N days. Use "Run workflow" in the Actions tab to change N.
+
+RIPEstat timestamps have a resolution of 1 second, so these hourly numbers are coarser than the histogram above, which was made from RIS Live data.
+
 ## IPv4 vs IPv6
 You might ask: "What about IPv4 or peers that don't support IPv6?" or "Can you also set this up with IPv4?". The short answers are: Internet peers that don't support IPv6 nowadays really need to get their act together. And between IPv4 and IPv6 the propagation times should be pretty much the same. Nevertheless, if you have a /24 public IPv4 prefix laying around that you want to donate for this project, let me know. 
 
 ## Changelog
 
 * **2023-11-18:** Changed prefix to 2602:fb2a:ff::/48 and added support for [AWS BYOASN](https://docs.aws.amazon.com/vpc/latest/ipam/tutorials-byoasn.html) with the ASN 213151.
+* **2026-12-14:** Added a GitHub Actions workflow that calculates the hourly propagation times from RIPEstat and draws a graph. The Lambda now also stores every event under `events/`.

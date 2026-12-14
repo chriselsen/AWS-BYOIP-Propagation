@@ -9,7 +9,7 @@ For every announce/withdraw event written by the Lambda (see backend/), this scr
   4. appends one summary row per event to data/propagation.csv.
 
 Events that are already in the CSV are skipped, so the script can be re-run at any time.
-RIPEstat publishes RIS data with a delay of a few hours, so only events older than
+RIPEstat publishes RIS data with a delay of several hours, so only events older than
 LAG_HOURS are processed. Events for which RIPEstat returns no data yet are retried on the
 next run until they fall out of the BACKFILL_DAYS window.
 
@@ -35,7 +35,8 @@ EVENT_BASE = os.environ.get("EVENT_BASE", "https://byoip.as213151.net/events/")
 EVENT_REGION = os.environ.get("EVENT_REGION", "us-east-1")  # AWS region the Lambda runs in
 RIPESTAT_URL = "https://stat.ripe.net/data/bgp-updates/data.json"
 
-LAG_HOURS = 3          # do not process events younger than this (RIPEstat ingestion delay)
+LAG_HOURS = 6          # do not process events younger than this (RIPEstat ingestion delay)
+MIN_PEER_RATIO = 0.5   # skip an event with fewer peers than this share of the recent median (partial data)
 BACKFILL_DAYS = 14     # how far back to look for events that are not in the CSV yet
 WINDOW_BEFORE = 60     # seconds before T0 to request from RIPEstat
 WINDOW_AFTER = 1200    # seconds after T0 that count towards convergence (withdrawals take minutes)
@@ -134,6 +135,12 @@ def summarize(event, delays, unconverged):
     }
 
 
+def recent_peer_median(rows, n=48):
+    """Median peer count of the last n stored events, or None if there are too few to judge."""
+    peers = sorted(int(r["peers"]) for _, r in sorted(rows.items())[-n:])
+    return percentile(peers, 50) if len(peers) >= 6 else None
+
+
 def load_rows():
     if not CSV_PATH.exists():
         return {}
@@ -156,17 +163,20 @@ def main():
     last_hour = (now - timedelta(hours=LAG_HOURS)).replace(minute=0, second=0, microsecond=0)
     hour = (now - timedelta(days=BACKFILL_DAYS)).replace(minute=0, second=0, microsecond=0)
 
-    added = errors = 0
+    added = errors = missing = 0
     while hour <= last_hour:
         key = hour.strftime(TIME_FMT)
         if key not in rows:
             try:
                 event = fetch_event(hour)
                 if event is None:
-                    print(f"{key}: no event file")
+                    missing += 1
                 else:
                     delays, unconverged = compute_delays(event["action"], float(event["ts"]), fetch_updates(float(event["ts"])))
-                    if delays:
+                    typical = recent_peer_median(rows)
+                    if delays and typical and len(delays) < MIN_PEER_RATIO * typical:
+                        print(f"{key}: only {len(delays)} peers (usually {typical:.0f}), RIS data incomplete, will retry")
+                    elif delays:
                         rows[key] = summarize(event, delays, unconverged)
                         added += 1
                         print(f"{key}: {event['action']} peers={len(delays)} median={rows[key]['median']}s")
@@ -178,7 +188,7 @@ def main():
         hour += timedelta(hours=1)
 
     save_rows(rows)
-    print(f"added {added} events, {errors} errors, {len(rows)} total")
+    print(f"added {added} events, {missing} hours without event file, {errors} errors, {len(rows)} total")
 
 
 if __name__ == "__main__":

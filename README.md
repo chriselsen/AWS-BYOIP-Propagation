@@ -7,7 +7,9 @@ This repository provides tools for the research of BGP propagation times for [AW
 [![Support via PayPal](https://raw.githubusercontent.com/chriselsen/chriselsen/main/paypal-donate.png)](https://www.paypal.me/christianelsen)
 [![Sponsor on Github](https://raw.githubusercontent.com/chriselsen/chriselsen/main/github-sponsor.png)](https://github.com/sponsors/chriselsen)
 
-## Current propagation times (last 7 days)
+## Current propagation times
+
+### Last 7 days, one point per event
 ![](https://raw.githubusercontent.com/chriselsen/AWS-BYOIP-Propagation/graphs/hourly-propagation.png)
 
 The graph is rebuilt automatically every 3 hours from the RIPE RIS data of the most recent hourly events. It shows how many seconds RIPE RIS peers needed to see the change after the AWS API call returned:
@@ -15,7 +17,9 @@ The graph is rebuilt automatically every 3 hours from the RIPE RIS data of the m
 * **Withdraw** (odd UTC hours): until the peer has dropped the route.
 * The line is the median over all RIS peers, the shaded area covers the 5th to 95th percentile. The bottom panel shows how many peers contributed to each event.
 
-The numbers behind the graph, including the slowest peer per event, are in [data/propagation.csv](data/propagation.csv). See [How the hourly graph is calculated](#how-the-graphs-are-calculated) for the method and its limits.
+The newest point is usually 4 to 8 hours old: the collector waits 4 hours until RIPEstat has published the RIS data of an event, and a scheduled run can start up to about 90 minutes late.
+
+The numbers behind the graph, including the slowest peer per event, are in [data/propagation.csv](data/propagation.csv). See [How the graphs are calculated](#how-the-graphs-are-calculated) for the method and its limits.
 
 ### Last 30 days, one point per day
 ![](https://raw.githubusercontent.com/chriselsen/AWS-BYOIP-Propagation/graphs/daily-propagation.png)
@@ -32,14 +36,14 @@ The tools in this repository should allow you to determine this propagation dela
 
 ## How does this work
 For this project the IPv6 prefix ```2602:fb2a:ff::/48``` was set aside and [configured as AWS BYOIP](https://www.edge-cloud.net/2022/07/19/hands-on-with-aws-byoip/). In addition a Lambda script triggers regular announce and withdraw actions on this particular prefix. 
-More specifically this AWS BYOIP range is announced every even hour (UTC) and withdrawn every uneven hour (UTC). Therefore looking at BGP route tables at various places around the globe aound this time will provide an indication of the propagation times. 
+More specifically this AWS BYOIP range is announced every even hour (UTC) and withdrawn every odd hour (UTC). Therefore looking at BGP route tables at various places around the globe around this time will provide an indication of the propagation times. 
 
 ### Backend
 On the "backend" side a [Lambda Script](https://github.com/chriselsen/AWS-BYOIP-Propagation/blob/main/backend/LambdaAnnounceWithdrawBYOIP.py) is triggered via [EventBridge every hour on the hour](https://docs.aws.amazon.com/lambda/latest/dg/services-cloudwatchevents-expressions.html). 
 
-On even hours (UTC) the event action of "advertise" triggeres the configured BYOIP CIDR to be advertised. 
-On uneven hours (UTC) the event action of "withdraw" causes the CIDR to be withdrawn.
-As EventBridge triggered Lambda scripts run with a slight random delay of a few seconds, the exact timestamp of the last run
+On even hours (UTC) the event action of "advertise" triggers the configured BYOIP CIDR to be advertised. 
+On odd hours (UTC) the event action of "withdraw" causes the CIDR to be withdrawn.
+As EventBridge triggered Lambda scripts start a few seconds after the full hour (advertise at about :00:06, withdraw at about :00:30), the exact timestamp of the last run
 can be determined here: https://byoip.as213151.net/us-east-1.html
 
 The Lambda is invoked by two EventBridge rules, one for even and one for odd hours. The payload of the rule must contain `action` (`advertise` or `withdraw`). The optional keys `CIDR`, `ASN`, `BUCKET` and `FILE` override the defaults (`2602:fb2a:ff::/48`, `213151`, `byoip.as213151.net`, `us-east-1.html`).
@@ -64,17 +68,17 @@ With this role a test event can only write `us-east-1.html`, so a test invocatio
 ### Frontend
 You can run the "frontend" client - a [Python script](https://github.com/chriselsen/AWS-BYOIP-Propagation/blob/main/scripts/ripe-ris-byoip-client.py) that uses the [RIPE Routing Information Service Live (RIS Live) feed](https://ris-live.ripe.net/). RIS Live is a feed that offers BGP messages in real-time. It collects information from the RIS Route Collectors (RRCs) and uses a WebSocket JSON API to monitor and detect routing events around the world.
 
-By selectively listening to BGP messages related to the IPv6 prefix ```2602:fb2a:ff::/48``` around hour marks, you can compare the timestamp of messages received by the various RIS Route Collectors (RRCs) to the timestamp from https://byoip.as213151.net/us-east-1.html on when the corresponding change at the source occured. 
+By selectively listening to BGP messages related to the IPv6 prefix ```2602:fb2a:ff::/48``` around hour marks, you can compare the timestamp of messages received by the various RIS Route Collectors (RRCs) to the timestamp from https://byoip.as213151.net/us-east-1.html on when the corresponding change at the source occurred. 
 
 As an alternative you can also look at the [RIPE Routing Information Service Live (RIS Live) feed](https://ris-live.ripe.net/) directly via a browser. 
 
 ## Examples
 
-Below you can see the screenshot from ```https://ris-live.ripe.net/``` where an "announcement" UPDATE message was received from ASN 396998 by the RIS Route Collector [RRC11 -- NYIIX, New York City, New York, US)](https://www.ris.ripe.net/peerlist/rrc11.shtml) at the timestamp 1700510430.03. 
+Below you can see the screenshot from ```https://ris-live.ripe.net/``` where an "announcement" UPDATE message was received from ASN 396998 by the RIS Route Collector [RRC11 -- NYIIX, New York City, New York, US](https://www.ris.ripe.net/peerlist/rrc11.shtml) at the timestamp 1700510430.03. 
 
 ![](https://raw.githubusercontent.com/chriselsen/AWS-BYOIP-Propagation/main/examples/BYOIP-RIPE-RIS-Output.png)
 
-Looking at the output of ```https://byoip.as213151.net/us-east-1.html``` around this time would provide you with:
+At that time, the output of ```https://byoip.as213151.net/us-east-1.html``` was:
 ```
 aws-region: us-east-1
 action: advertise
@@ -92,7 +96,7 @@ If you are only interested in learning when a certain ASN - e.g. AS213151 - rece
 
 Using the [RIPE RIS AWS BYOIP example script](https://github.com/chriselsen/AWS-BYOIP-Propagation/blob/main/scripts/ripe-ris-byoip-client.py) you can e.g. collect the above propagation time for multiple locations and ASN and create a histogram of the propagation delays. 
 
-Below is an example, where you can see that a majority of ASN have converged at around 18.3 seconds, as well as 19.3 seconds after the [AdvertiseByoipCidr](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_AdvertiseByoipCidr.html) API was called.
+Below is an example from November 2023, where you can see that a majority of ASN have converged at around 18.3 seconds, as well as 19.3 seconds after the [AdvertiseByoipCidr](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_AdvertiseByoipCidr.html) API was called. The current graphs at the top show larger differences between events.
 
 ![](https://raw.githubusercontent.com/chriselsen/AWS-BYOIP-Propagation/main/examples/BYOIP-Propagation-Times.png)
 
@@ -108,7 +112,7 @@ How it works:
 RIPEstat timestamps have a resolution of 1 second, so these hourly numbers are coarser than the histogram above, which was made from RIS Live data.
 
 ## IPv4 vs IPv6
-You might ask: "What about IPv4 or peers that don't support IPv6?" or "Can you also set this up with IPv4?". The short answers are: Internet peers that don't support IPv6 nowadays really need to get their act together. And between IPv4 and IPv6 the propagation times should be pretty much the same. Nevertheless, if you have a /24 public IPv4 prefix laying around that you want to donate for this project, let me know. 
+You might ask: "What about IPv4 or peers that don't support IPv6?" or "Can you also set this up with IPv4?". The short answers are: Internet peers that don't support IPv6 nowadays really need to get their act together. And between IPv4 and IPv6 the propagation times should be pretty much the same. Nevertheless, if you have a /24 public IPv4 prefix lying around that you want to donate for this project, let me know. 
 
 ## Changelog
 

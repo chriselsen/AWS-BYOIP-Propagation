@@ -68,7 +68,16 @@ With this role a test event can only write `us-east-1.html`, so a test invocatio
 ### Frontend
 You can run the "frontend" client - a [Python script](https://github.com/chriselsen/AWS-BYOIP-Propagation/blob/main/scripts/ripe-ris-byoip-client.py) that uses the [RIPE Routing Information Service Live (RIS Live) feed](https://ris-live.ripe.net/). RIS Live is a feed that offers BGP messages in real-time. It collects information from the RIS Route Collectors (RRCs) and uses a WebSocket JSON API to monitor and detect routing events around the world.
 
-By selectively listening to BGP messages related to the IPv6 prefix ```2602:fb2a:ff::/48``` around hour marks, you can compare the timestamp of messages received by the various RIS Route Collectors (RRCs) to the timestamp from https://byoip.as213151.net/us-east-1.html on when the corresponding change at the source occurred. 
+The script ([ripe-ris-byoip-client.py](scripts/ripe-ris-byoip-client.py)) listens to the BGP updates of the prefix, reads the exact time T0 of the AWS API call from the event record of the Lambda (see Backend above) and prints for every RIS peer how many seconds after T0 it saw the change, followed by a summary (peers, minimum, median, 95th percentile, maximum). The timestamps of RIS Live have a sub-second resolution, RIPEstat, which the graphs above use, has a resolution of 1 second.
+```
+pip install websocket-client
+python scripts/ripe-ris-byoip-client.py                  # event of the nearest full hour
+python scripts/ripe-ris-byoip-client.py --csv peers.csv  # also write one line per peer
+python scripts/ripe-ris-byoip-client.py --help           # prefix, region, hour, duration, ...
+```
+Start it a minute before the full hour. RIS Live only streams what happens while you are connected, so updates sent before the start of the script are missed (the script warns if it started after T0). For an advertise it listens for 3 minutes, for a withdraw for 20 minutes, as some peers need that long. For a withdraw a peer counts as converged when its last update of the prefix is a withdrawal.
+
+Without the event record you can do the same by hand: compare the timestamp of a message received by a RIS Route Collector (RRC) with the timestamp from https://byoip.as213151.net/us-east-1.html on when the corresponding change at the source occurred.
 
 As an alternative you can also look at the [RIPE Routing Information Service Live (RIS Live) feed](https://ris-live.ripe.net/) directly via a browser. 
 
@@ -94,7 +103,7 @@ If you are only interested in learning when a certain ASN - e.g. AS213151 - rece
 
 ## Analyzing data
 
-Using the [RIPE RIS AWS BYOIP example script](https://github.com/chriselsen/AWS-BYOIP-Propagation/blob/main/scripts/ripe-ris-byoip-client.py) you can e.g. collect the above propagation time for multiple locations and ASN and create a histogram of the propagation delays. 
+Using the [RIPE RIS AWS BYOIP script](scripts/ripe-ris-byoip-client.py) with `--csv` you can collect the above propagation time for multiple locations and ASN and create a histogram of the propagation delays. 
 
 Below is an example from November 2023, where you can see that a majority of ASN have converged at around 18.3 seconds, as well as 19.3 seconds after the [AdvertiseByoipCidr](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_AdvertiseByoipCidr.html) API was called. The current graphs at the top show larger differences between events.
 
@@ -121,3 +130,4 @@ You might ask: "What about IPv4 or peers that don't support IPv6?" or "Can you a
 * **2026-12-14:** Dedicated, locked-down execution role for the Lambda (see `backend/iam`). The Lambda raises API errors, so they show up as failed invocations. Added unit tests and a workflow that runs them on pull requests.
 * **2026-12-14:** The collector processes events after 4 hours instead of 6, no longer looks for event records before the first one (2026-12-14T05:00Z) and the workflow runs every 3 hours. The graph is published on the `graphs` branch.
 * **2026-12-14:** Added a daily summary graph of the last 30 days next to the graph of single events.
+* **2026-12-15:** The RIS Live script reads T0 from the event record, prints the delay of every peer with a summary, can write a CSV file and reconnects when the connection drops.

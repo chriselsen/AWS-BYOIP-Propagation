@@ -11,6 +11,10 @@ on:
       daily_days:
         description: "Days shown in the daily summary graph"
         default: "30"
+      recompute:
+        description: "Rebuild data/propagation.csv from the first event (replaces all rows)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -26,6 +30,7 @@ jobs:
     env:
       DAYS: ${{ inputs.days || '7' }}
       DAILY_DAYS: ${{ inputs.daily_days || '30' }}
+      RECOMPUTE: ${{ inputs.recompute || 'false' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -38,7 +43,12 @@ jobs:
       - run: pip install -r scripts/requirements.txt
 
       - name: Collect new events from RIPEstat
-        run: python scripts/collect.py
+        run: |
+          if [ "$RECOMPUTE" = "true" ]; then
+            python scripts/collect.py --recompute
+          else
+            python scripts/collect.py
+          fi
 
       - name: Draw graphs
         run: |

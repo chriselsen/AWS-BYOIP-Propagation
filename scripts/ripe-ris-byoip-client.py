@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 DEFAULT_PREFIX = "2602:fb2a:ff::/48"
 EVENT_URL = "https://byoip.as213151.net/events/{region}/{hour}.json"
 RIS_URL = "wss://ris-live.ripe.net/v1/ws/?client=aws-byoip-propagation-client-2"
-DEFAULT_DURATION = {"advertise": 180, "withdraw": 1200}   # seconds after T0
+DEFAULT_DURATION = {"advertise": 180, "withdraw": 3300}   # seconds after T0
 HOUR_FMT = "%Y-%m-%dT%H"
 
 
@@ -173,7 +173,7 @@ def main(argv=None):
     p.add_argument("--hour", help="UTC hour of the event as YYYY-MM-DDTHH (default: the nearest full hour)")
     p.add_argument("--t0", type=float, help="Unix time of the AWS API call, instead of the event record")
     p.add_argument("--action", choices=["advertise", "withdraw"], help="needed with --t0")
-    p.add_argument("--duration", type=int, help="seconds to listen after T0 (default 180 for advertise, 1200 for withdraw)")
+    p.add_argument("--duration", type=int, help="seconds to listen after T0 (default 180 for advertise, 3300 for withdraw)")
     p.add_argument("--wait", type=int, default=600, help="seconds to wait for the event record (default %(default)s)")
     p.add_argument("--csv", help="write one line per peer to this file")
     p.add_argument("--quiet", action="store_true", help="only print the summary")

@@ -18,6 +18,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.dates as mdates  # noqa: E402
+import matplotlib.ticker as mticker  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -65,6 +66,48 @@ def demo_rows(days):
     return rows
 
 
+LOG_TICKS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
+
+
+def clip_for_log(values):
+    """Values for a logarithmic axis: at least 1 second (the data has a resolution of 1 second), NaN stays NaN."""
+    return [v if v != v else max(v, 1.0) for v in values]
+
+
+def set_log_axis(ax, values):
+    """Logarithmic seconds axis with plain numbers as ticks (1, 2, 5, 10, 20, ...), limits just outside the data.
+    A single very slow event no longer flattens all the others."""
+    vals = [v for v in values if v == v]
+    lo = max([t for t in LOG_TICKS if vals and t <= min(vals) * 0.9] or [1])
+    hi = min([t for t in LOG_TICKS if vals and t >= max(vals) * 1.6] or [100 if not vals else LOG_TICKS[-1]])   # headroom for the legend
+    if hi <= lo:
+        hi = lo * 10
+    ax.set_yscale("log")
+    ax.set_ylim(lo, hi)
+    ax.yaxis.set_major_locator(mticker.FixedLocator([t for t in LOG_TICKS if lo <= t <= hi]))
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:g}"))
+    ax.yaxis.set_minor_locator(mticker.NullLocator())
+    ax.set_ylabel("seconds (logarithmic scale)")
+    ax.grid(axis="y", color="#dddddd")
+
+
+def draw_peers(ax, rows):
+    """Peers behind each event as lines. The axis is zoomed to the data, otherwise 332 or 336 peers look the same."""
+    for action in ("advertise", "withdraw"):
+        sel = [r for r in rows if r["action"] == action]
+        if sel:
+            ax.plot([r["time"] for r in sel], [r["peers"] for r in sel], color=COLORS[action], lw=1, marker="o", ms=3, label=action)
+    peers = [r["peers"] for r in rows]
+    if peers:
+        lo, hi = min(peers), max(peers)
+        pad = max(2, (hi - lo) * 0.25)
+        ax.set_ylim(lo - pad, hi + pad)
+        ax.yaxis.set_major_locator(mticker.MaxNLocator(nbins=4, integer=True))
+        ax.legend(loc="lower right", fontsize=8, ncol=2, frameon=False)
+    ax.set_ylabel("RIS peers")
+    ax.grid(axis="y", color="#dddddd")
+
+
 def series(rows, action, max_gap=timedelta(hours=3)):
     """X values and column lists; a NaN is inserted at collection gaps so lines are not drawn across them."""
     xs, cols, prev = [], {k: [] for k in ("p5", "median", "p95")}, None
@@ -92,24 +135,19 @@ def draw(rows, days, out, demo=False):
         xs, c = series(rows, action)
         color = COLORS[action]
         if xs:
-            ax.fill_between(xs, c["p5"], c["p95"], color=color, alpha=0.2, label="5th to 95th percentile of RIS peers")
-            ax.plot(xs, c["median"], color=color, lw=1.6, marker="o", ms=3, label="median")
+            lo, med, hi = clip_for_log(c["p5"]), clip_for_log(c["median"]), clip_for_log(c["p95"])
+            ax.fill_between(xs, lo, hi, color=color, alpha=0.2, label="5th to 95th percentile of RIS peers")
+            ax.plot(xs, med, color=color, lw=1.6, marker="o", ms=3, label="median")
             ax.legend(loc="upper right", fontsize=8, ncol=2, frameon=False)
+            set_log_axis(ax, lo + med + hi)
         else:
             ax.text(0.5, 0.5, "No data yet", transform=ax.transAxes, ha="center", va="center", color="#7f7f7f")
+            set_log_axis(ax, [])
         ax.set_title(TITLES[action], fontsize=10, loc="left")
-        ax.set_ylabel("seconds")
-        ax.set_ylim(bottom=0, top=(ax.get_ylim()[1] * 1.15) if xs else 1)
-        ax.grid(axis="y", color="#dddddd")
 
     ax = axes[2]
-    for action, offset in (("advertise", -0.2), ("withdraw", 0.2)):
-        sel = [r for r in rows if r["action"] == action]
-        ax.bar([mdates.date2num(r["time"]) + offset / 24 for r in sel], [r["peers"] for r in sel],
-               width=0.35 / 24, color=COLORS[action])
-    ax.set_ylabel("RIS peers")
-    ax.set_title("Number of RIS peers that contributed to each event", fontsize=10, loc="left")
-    ax.grid(axis="y", color="#dddddd")
+    draw_peers(ax, rows)
+    ax.set_title("Number of RIS peers that contributed to each event (the axis does not start at 0)", fontsize=10, loc="left")
 
     axes[2].set_xlim(start, end)
     axes[2].xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=10))
@@ -124,6 +162,7 @@ def draw(rows, days, out, demo=False):
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=130, bbox_inches="tight")
+    return fig
 
 
 def daily_stats(rows, action):
@@ -175,16 +214,16 @@ def draw_daily(rows, days, out, demo=False):
         xs, c = daily_series(stats)
         color = COLORS[action]
         if xs:
-            ax.fill_between(xs, c["lo"], c["hi"], color=color, alpha=0.2, label="fastest to slowest event median of the day")
-            ax.plot(xs, c["median"], color=color, lw=1.6, marker="o", ms=4, label="median of the event medians")
-            ax.plot(xs, c["p95"], color=color, lw=1, ls="--", label="highest 95th percentile of any event")
-            ax.legend(loc="upper right", fontsize=8, ncol=1, frameon=False)
+            lo, med, hi, p95 = (clip_for_log(c[k]) for k in ("lo", "median", "hi", "p95"))
+            ax.fill_between(xs, lo, hi, color=color, alpha=0.2, label="fastest to slowest event median of the day")
+            ax.plot(xs, med, color=color, lw=1.6, marker="o", ms=4, label="median of the event medians")
+            ax.plot(xs, p95, color=color, lw=1, ls="--", label="highest 95th percentile of any event")
+            ax.legend(loc="upper left", fontsize=8, ncol=1, frameon=False)
+            set_log_axis(ax, lo + med + hi + p95)
         else:
             ax.text(0.5, 0.5, "No data yet", transform=ax.transAxes, ha="center", va="center", color="#7f7f7f")
+            set_log_axis(ax, [])
         ax.set_title(daily_titles[action], fontsize=10, loc="left")
-        ax.set_ylabel("seconds")
-        ax.set_ylim(bottom=0, top=(ax.get_ylim()[1] * 1.3) if xs else 1)
-        ax.grid(axis="y", color="#dddddd")
 
     ax = axes[2]
     for action, offset in (("advertise", -0.2), ("withdraw", 0.2)):
@@ -209,6 +248,7 @@ def draw_daily(rows, days, out, demo=False):
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=130, bbox_inches="tight")
+    return fig
 
 
 def main():

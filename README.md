@@ -15,7 +15,7 @@ This repository provides tools for the research of BGP propagation times for [AW
 The graph is rebuilt automatically every 3 hours from the RIPE RIS data of the most recent hourly events. It shows how many seconds RIPE RIS peers needed to see the change after the AWS API call returned:
 * **Advertise** (even UTC hours): until the peer has a route for the prefix.
 * **Withdraw** (odd UTC hours): until the peer has dropped the route.
-* The line is the median over all RIS peers, the shaded area covers the 5th to 95th percentile. The bottom panel shows how many peers contributed to each event.
+* The line is the median over all RIS peers, the shaded area covers the 5th to 95th percentile. The vertical axes of the two upper panels are logarithmic, so that a rare, very slow event does not flatten all the others. The bottom panel shows how many peers contributed to each event, its axis does not start at 0, so that small differences are visible.
 
 The newest point is usually 4 to 8 hours old: the collector waits 4 hours until RIPEstat has published the RIS data of an event, and a scheduled run can start up to about 90 minutes late.
 
@@ -24,7 +24,7 @@ The numbers behind the graph, including the slowest peer per event, are in [data
 ### Last 30 days, one point per day
 ![](https://raw.githubusercontent.com/chriselsen/AWS-BYOIP-Propagation/graphs/daily-propagation.png)
 
-The daily summary shows the trend. For each UTC day and action the solid line is the median of that day's event medians, the shaded area runs from the fastest to the slowest event median of the day, and the dashed line is the highest 95th percentile of any event that day. The bottom panel counts the events per day, so incomplete days (the first and the current one) are easy to spot.
+The daily summary shows the trend. For each UTC day and action the solid line is the median of that day's event medians, the shaded area runs from the fastest to the slowest event median of the day, and the dashed line is the highest 95th percentile of any event that day. The vertical axes are logarithmic, as in the graph above. The bottom panel counts the events per day, so incomplete days (the first and the current one) are easy to spot.
 
 ## What is BYOIP?
 With [AWS BYOIP (VPC)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-byoip.html) you can bring part or all of your publicly routable IPv4 or IPv6 address range from your on-premises network to your AWS account. You continue to control the address range, but by default, AWS advertises it on the internet. After you bring the address range to AWS, it appears in your AWS account as an address pool.
@@ -132,3 +132,4 @@ You might ask: "What about IPv4 or peers that don't support IPv6?" or "Can you a
 * **2026-12-14:** Added a daily summary graph of the last 30 days next to the graph of single events.
 * **2026-12-15:** The RIS Live script reads T0 from the event record, prints the delay of every peer with a summary, can write a CSV file and reconnects when the connection drops.
 * **2026-12-16:** The collector looks 55 minutes (was 20) after each event, because some withdrawals take almost an hour, and no longer skips slow events as incomplete. The workflow can rebuild the CSV (input `recompute`). The RIS Live script listens 55 minutes after a withdraw.
+* **2026-12-16:** The graphs use logarithmic axes for the times, because single very slow withdrawals flattened the rest, and the peers panel shows the numbers zoomed in.

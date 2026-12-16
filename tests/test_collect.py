@@ -53,6 +53,14 @@ class WithdrawDelays(unittest.TestCase):
         self.assertEqual(sorted(d), [int(T0) + 40 - T0, int(T0) + 90 - T0])
         self.assertEqual(unconverged, 1)
 
+    def test_a_peer_that_needs_50_minutes_is_still_counted(self):
+        d, unconverged = collect.compute_delays("withdraw", T0, [upd("a", "A", 30), upd("a", "W", 3000)])
+        self.assertEqual(sorted(d), [int(T0) + 3000 - T0])
+        self.assertEqual(unconverged, 0)
+        d, _ = collect.compute_delays("withdraw", T0, [upd("a", "W", collect.WINDOW_AFTER + 60)])      # after the window
+        self.assertEqual(d, [])
+        self.assertLess(collect.WINDOW_AFTER, 3600)               # the next event starts 3600 s after T0
+
     def test_withdrawal_wins_a_tie_within_one_second(self):
         d, unconverged = collect.compute_delays("withdraw", T0, [upd("a", "A", 60), upd("a", "W", 60)])
         self.assertEqual(len(d), 1)
@@ -73,8 +81,13 @@ class Summary(unittest.TestCase):
 
 class PeerMedian(unittest.TestCase):
     def test_needs_enough_rows(self):
-        self.assertIsNone(collect.recent_peer_median({f"k{i}": {"peers": "300"} for i in range(5)}))
-        self.assertEqual(collect.recent_peer_median({f"k{i}": {"peers": "300"} for i in range(6)}), 300)
+        row = {"peers": "300", "unconverged": "0"}
+        self.assertIsNone(collect.recent_peer_median({f"k{i}": row for i in range(5)}))
+        self.assertEqual(collect.recent_peer_median({f"k{i}": row for i in range(6)}), 300)
+
+    def test_unconverged_peers_count_as_peers_that_sent_updates(self):
+        row = {"peers": "250", "unconverged": "50"}
+        self.assertEqual(collect.recent_peer_median({f"k{i}": row for i in range(6)}), 300)
 
 
 class Main(unittest.TestCase):
@@ -91,7 +104,7 @@ class Main(unittest.TestCase):
         for i in range(8):
             key = (now - timedelta(days=30, hours=i)).strftime(collect.TIME_FMT)
             rows[key] = {f: "0" for f in collect.FIELDS}
-            rows[key]["peers"] = "300"
+            rows[key].update(event_time=key, peers="300")
         collect.save_rows(rows)
 
     def run_main(self, peers_for_last_hour, event_missing=False):
@@ -119,6 +132,49 @@ class Main(unittest.TestCase):
         key = self.last.strftime(collect.TIME_FMT)
         self.assertNotIn(key, self.run_main(peers_for_last_hour=100))
         self.assertIn(key, self.run_main(peers_for_last_hour=300))
+
+    def test_slow_event_with_many_unconverged_peers_is_stored(self):
+        """A withdraw that takes very long is real data, not an incomplete RIPEstat result."""
+        last = self.last
+
+        def fake_event(hour):
+            return {"action": "withdraw", "ts": hour.timestamp() + 6} if hour == last else None
+
+        def fake_updates(t0):
+            attrs = lambda i, a: {"source_id": f"p{i}", "target_prefix": collect.PREFIX, "path": [1, collect.ORIGIN_ASN]} if a else {"source_id": f"p{i}", "target_prefix": collect.PREFIX}
+            ups = [{"timestamp": int(t0) + 20, "type": "W", "attrs": attrs(i, False)} for i in range(300)]
+            # 200 peers announce another path afterwards, their last update is an announcement
+            ups += [{"timestamp": int(t0) + 30, "type": "A", "attrs": attrs(i, True)} for i in range(200)]
+            return ups
+
+        with mock.patch.object(collect, "BACKFILL_DAYS", 1), \
+                mock.patch.object(collect, "fetch_event", fake_event), \
+                mock.patch.object(collect, "fetch_updates", fake_updates):
+            collect.main()
+        row = collect.load_rows()[last.strftime(collect.TIME_FMT)]
+        self.assertEqual((row["peers"], row["unconverged"]), ("100", "200"))
+
+    def test_recompute_replaces_all_rows_from_the_first_event(self):
+        first = self.last - timedelta(hours=2)
+        seeded = set(collect.load_rows())
+        asked = []
+
+        def fake_event(hour):
+            asked.append(hour)
+            return {"action": "advertise", "ts": hour.timestamp() + 6}
+
+        def fake_updates(t0):
+            return [{"timestamp": int(t0) + 20, "type": "A",
+                     "attrs": {"source_id": f"p{i}", "target_prefix": collect.PREFIX, "path": [1, collect.ORIGIN_ASN]}} for i in range(300)]
+
+        with mock.patch.object(collect, "FIRST_EVENT", first), \
+                mock.patch.object(collect, "fetch_event", fake_event), \
+                mock.patch.object(collect, "fetch_updates", fake_updates):
+            collect.main(recompute=True)
+        rows = collect.load_rows()
+        self.assertEqual(sorted(rows), [(first + timedelta(hours=i)).strftime(collect.TIME_FMT) for i in range(3)])
+        self.assertFalse(seeded & set(rows))                     # the seeded rows are gone
+        self.assertEqual(min(asked), first)
 
     def test_missing_event_file_is_ignored(self):
         key = self.last.strftime(collect.TIME_FMT)

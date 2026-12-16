@@ -9,6 +9,7 @@ For every announce/withdraw event written by the Lambda (see backend/), this scr
   4. appends one summary row per event to data/propagation.csv.
 
 Events that are already in the CSV are skipped, so the script can be re-run at any time.
+With --recompute the CSV is rebuilt from the first event on.
 RIPEstat publishes RIS data with a delay of several hours, so only events older than
 LAG_HOURS are processed. Events for which RIPEstat returns no data yet are retried on the
 next run until they fall out of the BACKFILL_DAYS window.
@@ -18,6 +19,8 @@ Delay definition per peer (RIPEstat timestamps have 1 second resolution):
   withdraw:  last update for the prefix within the window; counted only if it is a
              withdrawal (W). Peers whose last update is still an announcement are
              counted in the "unconverged" column.
+The window is 55 minutes after T0. An event is skipped as "incomplete" only if few peers sent
+any update at all, a slow event with many unconverged peers is stored with its real numbers.
 """
 import csv
 import os
@@ -36,11 +39,12 @@ EVENT_REGION = os.environ.get("EVENT_REGION", "us-east-1")  # AWS region the Lam
 RIPESTAT_URL = "https://stat.ripe.net/data/bgp-updates/data.json"
 
 LAG_HOURS = 4          # do not process events younger than this (RIPEstat ingestion delay)
-MIN_PEER_RATIO = 0.5   # skip an event with fewer peers than this share of the recent median (partial data)
+MIN_PEER_RATIO = 0.5   # skip an event if fewer peers than this share of the recent median sent any update (partial data)
 BACKFILL_DAYS = 14     # how far back to look for events that are not in the CSV yet
 FIRST_EVENT = datetime(2026, 12, 14, 5, tzinfo=timezone.utc)  # first hour with an event record, nothing exists before
 WINDOW_BEFORE = 60     # seconds before T0 to request from RIPEstat
-WINDOW_AFTER = 1200    # seconds after T0 that count towards convergence (withdrawals take minutes)
+WINDOW_AFTER = 3300    # seconds after T0 that count towards convergence: withdrawals take minutes, the slowest
+                       # ones almost an hour. The next event starts 3600 s after T0, so this is the maximum.
 
 CSV_PATH = Path(__file__).resolve().parent.parent / "data" / "propagation.csv"
 FIELDS = ["event_time", "action", "t0", "peers", "unconverged", "min", "p5", "median", "p95", "max"]
@@ -137,8 +141,9 @@ def summarize(event, delays, unconverged):
 
 
 def recent_peer_median(rows, n=48):
-    """Median peer count of the last n stored events, or None if there are too few to judge."""
-    peers = sorted(int(r["peers"]) for _, r in sorted(rows.items())[-n:])
+    """Median number of peers that sent an update (converged and unconverged) in the last n stored events,
+    or None if there are too few to judge."""
+    peers = sorted(int(r["peers"]) + int(r["unconverged"]) for _, r in sorted(rows.items())[-n:])
     return percentile(peers, 50) if len(peers) >= 6 else None
 
 
@@ -158,11 +163,13 @@ def save_rows(rows):
             w.writerow(rows[key])
 
 
-def main():
-    rows = load_rows()
+def main(recompute=False):
+    """Process all events that are not in the CSV yet. With recompute=True the CSV is rebuilt from the
+    first event on, all stored rows are replaced (for example after a change of the window)."""
+    rows = {} if recompute else load_rows()
     now = datetime.now(timezone.utc)
     last_hour = (now - timedelta(hours=LAG_HOURS)).replace(minute=0, second=0, microsecond=0)
-    hour = max((now - timedelta(days=BACKFILL_DAYS)).replace(minute=0, second=0, microsecond=0), FIRST_EVENT)
+    hour = FIRST_EVENT if recompute else max((now - timedelta(days=BACKFILL_DAYS)).replace(minute=0, second=0, microsecond=0), FIRST_EVENT)
 
     added = errors = missing = 0
     while hour <= last_hour:
@@ -175,12 +182,14 @@ def main():
                 else:
                     delays, unconverged = compute_delays(event["action"], float(event["ts"]), fetch_updates(float(event["ts"])))
                     typical = recent_peer_median(rows)
-                    if delays and typical and len(delays) < MIN_PEER_RATIO * typical:
-                        print(f"{key}: only {len(delays)} peers (usually {typical:.0f}), RIS data incomplete, will retry")
+                    seen = len(delays) + unconverged       # peers that sent any update, whether they converged or not
+                    if delays and typical and seen < MIN_PEER_RATIO * typical:
+                        print(f"{key}: only {seen} peers sent updates (usually {typical:.0f}), RIS data incomplete, will retry")
                     elif delays:
                         rows[key] = summarize(event, delays, unconverged)
                         added += 1
-                        print(f"{key}: {event['action']} peers={len(delays)} median={rows[key]['median']}s")
+                        note = f" unconverged={unconverged}" if unconverged else ""
+                        print(f"{key}: {event['action']} peers={len(delays)}{note} median={rows[key]['median']}s")
                     else:
                         print(f"{key}: no RIS data yet, will retry")
             except Exception as e:  # keep going so one bad hour does not block the rest
@@ -193,4 +202,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import argparse
+    ap = argparse.ArgumentParser(description="Collect the propagation times of the BYOIP test prefix.")
+    ap.add_argument("--recompute", action="store_true", help="rebuild the CSV from the first event, replace all stored rows")
+    sys.exit(main(recompute=ap.parse_args().recompute))

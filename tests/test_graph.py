@@ -1,11 +1,13 @@
 import sys
 import tempfile
 import unittest
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import graph  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
 
 
 class GraphSmokeTests(unittest.TestCase):
@@ -58,6 +60,54 @@ class DailyTests(unittest.TestCase):
                 out = Path(tmp) / "d.png"
                 graph.draw_daily(rows, 30, out, demo=demo)
                 self.assertEqual(out.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+
+class AxisTests(unittest.TestCase):
+    def fig(self, rows, daily=False):
+        with tempfile.TemporaryDirectory() as tmp, warnings.catch_warnings():
+            warnings.simplefilter("error")                                   # no warnings from the log axes
+            f = (graph.draw_daily(rows, 30, Path(tmp) / "g.png") if daily else graph.draw(rows, 7, Path(tmp) / "g.png"))
+        self.addCleanup(plt.close, f)
+        return f
+
+    def test_clip_for_log(self):
+        out = graph.clip_for_log([0.0, 0.4, 7.5, float("nan")])
+        self.assertEqual(out[:3], [1.0, 1.0, 7.5])
+        self.assertTrue(out[3] != out[3])
+
+    def test_log_axis_limits_surround_the_data(self):
+        rows = [row(14, h, "withdraw", 200, p95=300) for h in (1, 3, 5)] + [row(14, 7, "withdraw", 2300, p95=2400)]
+        for r in rows:
+            r["p5"] = 100.0                                                      # realistic 5th percentile of a withdraw
+        ax = self.fig(rows).axes[1]
+        self.assertEqual(ax.get_yscale(), "log")
+        lo, hi = ax.get_ylim()
+        self.assertLessEqual(lo, 100)                                           # below the 5th percentile values
+        self.assertGreaterEqual(hi, 2400)                                       # above the outlier
+        self.assertLess(hi / lo, 200)                                           # ... but not absurdly wide
+
+    def test_advertise_and_withdraw_panels_and_the_daily_panels_are_logarithmic(self):
+        rows = graph.demo_rows(7)
+        self.assertEqual([a.get_yscale() for a in self.fig(rows).axes[:2]], ["log", "log"])
+        self.assertEqual([a.get_yscale() for a in self.fig(rows, daily=True).axes[:2]], ["log", "log"])
+
+    def test_zero_seconds_do_not_break_the_log_axis(self):
+        r = row(14, 1, "advertise", 0.0, p95=5.0)
+        r["p5"] = 0.0
+        self.fig([r, row(14, 3, "advertise", 20.0)])                           # would warn without clipping
+
+    def test_empty_graph_has_usable_log_axes(self):
+        f = self.fig([])
+        for ax in f.axes[:2]:
+            self.assertEqual(ax.get_yscale(), "log")
+            self.assertGreater(ax.get_ylim()[0], 0)
+
+    def test_peers_panel_is_zoomed_to_the_data(self):
+        f = self.fig([row(14, h, "advertise" if h % 2 == 0 else "withdraw", 30, peers=332 + h % 5) for h in range(8)])
+        lo, hi = f.axes[2].get_ylim()
+        self.assertGreater(lo, 300)                                              # does not start at 0
+        self.assertLess(hi - lo, 20)
+        self.assertEqual(len(f.axes[2].lines), 2)                                # one line per action
 
 
 if __name__ == "__main__":

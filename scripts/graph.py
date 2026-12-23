@@ -43,6 +43,43 @@ def read_rows(path):
     return sorted(rows, key=lambda r: r["time"])
 
 
+ANOMALY_COLOR = "#c0392b"
+ANOMALY_LABELS = {
+    "announced-before-t0": "route already announced before the API call (not measured)",
+    "withdrawn-before-t0": "route already withdrawn before the API call (not measured)",
+}
+
+
+def read_anomalies(path):
+    """Events whose change was already visible before the AWS API call, see scripts/collect.py."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    with open(path, newline="") as f:
+        return sorted(({
+            "time": datetime.strptime(r["event_time"], TIME_FMT).replace(tzinfo=timezone.utc),
+            "action": r["action"], "kind": r["kind"], "peers": int(r["peers"]),
+            "first": float(r["first"]), "median": float(r["median"]), "last": float(r["last"]),
+        } for r in csv.DictReader(f)), key=lambda a: a["time"])
+
+
+def demo_anomalies(days):
+    t = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0) - timedelta(days=min(days, 3))
+    t = t.replace(hour=22)
+    return [{"time": t, "action": "advertise", "kind": "announced-before-t0", "peers": 330, "first": -132.0, "median": -131.0, "last": -25.0}]
+
+
+def mark_anomalies(ax, anomalies, action):
+    """A dotted line and a marker at the bottom of the panel for each event that could not be measured."""
+    mine = [a for a in anomalies if a["action"] == action]
+    for i, a in enumerate(mine):
+        label = ANOMALY_LABELS.get(a["kind"], a["kind"]) if i == 0 else None
+        ax.axvline(a["time"], color=ANOMALY_COLOR, ls=":", lw=1.2, zorder=1)
+        ax.plot([a["time"]], [0.05], ls="none", marker="X", ms=8, color=ANOMALY_COLOR, zorder=5,
+                transform=ax.get_xaxis_transform(), clip_on=False, label=label)
+    return bool(mine)
+
+
 def demo_rows(days):
     """Synthetic data that only imitates the expected shape. Values are invented, only the layout is meant to be representative. Never commit this as real output."""
     rnd = random.Random(7)
@@ -125,7 +162,7 @@ def series(rows, action, max_gap=timedelta(hours=3)):
     return xs, cols
 
 
-def draw(rows, days, out, demo=False):
+def draw(rows, days, out, demo=False, anomalies=()):
     fig, axes = plt.subplots(3, 1, figsize=(12, 9), sharex=True,
                              gridspec_kw={"height_ratios": [3, 3, 1.1], "hspace": 0.25})
     end = datetime.now(timezone.utc)
@@ -138,11 +175,13 @@ def draw(rows, days, out, demo=False):
             lo, med, hi = clip_for_log(c["p5"]), clip_for_log(c["median"]), clip_for_log(c["p95"])
             ax.fill_between(xs, lo, hi, color=color, alpha=0.2, label="5th to 95th percentile of RIS peers")
             ax.plot(xs, med, color=color, lw=1.6, marker="o", ms=3, label="median")
-            ax.legend(loc="upper right", fontsize=8, ncol=2, frameon=False)
             set_log_axis(ax, lo + med + hi)
         else:
             ax.text(0.5, 0.5, "No data yet", transform=ax.transAxes, ha="center", va="center", color="#7f7f7f")
             set_log_axis(ax, [])
+        mark_anomalies(ax, anomalies, action)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(loc="upper right", fontsize=8, ncol=2, frameon=False)
         ax.set_title(TITLES[action], fontsize=10, loc="left")
 
     ax = axes[2]
@@ -199,7 +238,7 @@ def daily_series(stats):
     return xs, cols
 
 
-def draw_daily(rows, days, out, demo=False):
+def draw_daily(rows, days, out, demo=False, anomalies=()):
     fig, axes = plt.subplots(3, 1, figsize=(12, 9), sharex=True,
                              gridspec_kw={"height_ratios": [3, 3, 1.1], "hspace": 0.25})
     end = datetime.now(timezone.utc)
@@ -228,11 +267,19 @@ def draw_daily(rows, days, out, demo=False):
     ax = axes[2]
     for action, offset in (("advertise", -0.2), ("withdraw", 0.2)):
         st = daily_stats(rows, action)
-        ax.bar([mdates.date2num(datetime.combine(x["day"], datetime.min.time())) + offset for x in st],
-               [x["events"] for x in st], width=0.4, color=COLORS[action])
+        day_x = lambda d: mdates.date2num(datetime.combine(d, datetime.min.time())) + offset
+        ax.bar([day_x(x["day"]) for x in st], [x["events"] for x in st], width=0.4, color=COLORS[action])
+        # events that could not be measured stand on top of the measured ones, hatched
+        counts = {}
+        for a in anomalies:
+            if a["action"] == action and a["time"].date() >= first_day:
+                counts[a["time"].date()] = counts.get(a["time"].date(), 0) + 1
+        measured = {x["day"]: x["events"] for x in st}
+        ax.bar([day_x(d) for d in counts], list(counts.values()), bottom=[measured.get(d, 0) for d in counts],
+               width=0.4, fill=False, edgecolor=COLORS[action], hatch="////", linewidth=1)
     ax.set_ylabel("events")
     ax.set_ylim(0, 13.5)
-    ax.set_title("Events per day (12 per action when complete, the first and the current day are partial)", fontsize=10, loc="left")
+    ax.set_title("Events per day (12 per action when complete, the first and the current day are partial, hatched: not measured)", fontsize=10, loc="left")
     ax.grid(axis="y", color="#dddddd")
 
     axes[2].set_xlim(datetime.combine(first_day, datetime.min.time()) - timedelta(days=0.6), end.replace(tzinfo=None) + timedelta(days=0.6))
@@ -257,6 +304,7 @@ def main():
     p.add_argument("--daily", action="store_true", help="one point per UTC day instead of one per event")
     p.add_argument("--csv", default=ROOT / "data" / "propagation.csv")
     p.add_argument("--out", default=None, help="default docs/hourly-propagation.png, or docs/daily-propagation.png with --daily")
+    p.add_argument("--anomalies", default=ROOT / "data" / "anomalies.csv", help="events that were already visible before the API call")
     p.add_argument("--demo", action="store_true", help="use synthetic data (mockup)")
     a = p.parse_args()
     days = a.days if a.days is not None else (30 if a.daily else 7)
@@ -266,10 +314,12 @@ def main():
 
     rows = demo_rows(days) if a.demo else read_rows(a.csv)
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    anomalies = demo_anomalies(days) if a.demo else read_anomalies(a.anomalies)
+    anomalies = [x for x in anomalies if x["time"] >= cutoff]
     if a.daily:
-        draw_daily(rows, days, out, demo=a.demo)
+        draw_daily(rows, days, out, demo=a.demo, anomalies=anomalies)
     else:
-        draw([r for r in rows if r["time"] >= cutoff], days, out, demo=a.demo)
+        draw([r for r in rows if r["time"] >= cutoff], days, out, demo=a.demo, anomalies=anomalies)
 
 
 if __name__ == "__main__":

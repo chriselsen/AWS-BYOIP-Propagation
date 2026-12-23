@@ -79,6 +79,35 @@ class Summary(unittest.TestCase):
         self.assertEqual(row["min"], "0.0")
 
 
+class EarlyChanges(unittest.TestCase):
+    def test_advertise_counts_announcements_before_t0(self):
+        ups = [upd("a", "A", -130), upd("a", "A", -100), upd("b", "A", -25), upd("c", "A", -300)]
+        e = collect.early_changes("advertise", T0, ups)
+        self.assertEqual(e["peers"], 3)
+        self.assertEqual((e["first"], e["median"], e["last"]), (int(T0) - 300 - T0, int(T0) - 130 - T0, int(T0) - 25 - T0))
+
+    def test_ignores_what_is_not_an_early_announcement(self):
+        ups = [upd("a", "A", -700),                                  # before the 10 minute window
+               upd("b", "A", 5),                                     # after T0
+               upd("c", "W", -50),                                   # a withdrawal
+               upd("d", "A", -50, path=[64500, 64501]),              # other origin AS
+               upd("e", "A", -50, prefix="2001:db8::/48")]           # other prefix
+        self.assertIsNone(collect.early_changes("advertise", T0, ups))
+
+    def test_withdraw_counts_withdrawals_before_t0(self):
+        e = collect.early_changes("withdraw", T0, [upd("a", "W", -90), upd("b", "A", -90)])
+        self.assertEqual(e["peers"], 1)
+
+    def test_anomaly_file_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(collect, "ANOMALIES_PATH", Path(tmp) / "a.csv"):
+            event = {"action": "advertise", "ts": T0}
+            row = collect.anomaly_row("2026-12-21T22:00:00Z", event, {"peers": 330, "first": -132.4, "median": -130.6, "last": -24.9})
+            collect.save_anomalies({row["event_time"]: row})
+            back = collect.load_anomalies()
+            self.assertEqual(back["2026-12-21T22:00:00Z"]["kind"], "announced-before-t0")
+            self.assertEqual((back["2026-12-21T22:00:00Z"]["peers"], back["2026-12-21T22:00:00Z"]["median"]), ("330", "-131"))
+
+
 class PeerMedian(unittest.TestCase):
     def test_needs_enough_rows(self):
         row = {"peers": "300", "unconverged": "0"}
@@ -96,6 +125,9 @@ class Main(unittest.TestCase):
         patch = mock.patch.object(collect, "CSV_PATH", Path(self.tmp.name) / "p.csv")
         patch.start()
         self.addCleanup(patch.stop)
+        patch2 = mock.patch.object(collect, "ANOMALIES_PATH", Path(self.tmp.name) / "a.csv")
+        patch2.start()
+        self.addCleanup(patch2.stop)
         self.addCleanup(self.tmp.cleanup)
         now = datetime.now(timezone.utc)
         self.last = (now - timedelta(hours=collect.LAG_HOURS)).replace(minute=0, second=0, microsecond=0)
@@ -115,7 +147,7 @@ class Main(unittest.TestCase):
                 return None
             return {"action": "advertise" if hour.hour % 2 == 0 else "withdraw", "ts": hour.timestamp() + 6}
 
-        def fake_updates(t0):
+        def fake_updates(t0, before=None):
             n = peers_for_last_hour if int(t0) == int(last_ts) else 300
             kind = "A" if datetime.fromtimestamp(t0, timezone.utc).hour % 2 == 0 else "W"
             return [{"timestamp": int(t0) + 20, "type": kind,
@@ -140,7 +172,7 @@ class Main(unittest.TestCase):
         def fake_event(hour):
             return {"action": "withdraw", "ts": hour.timestamp() + 6} if hour == last else None
 
-        def fake_updates(t0):
+        def fake_updates(t0, before=None):
             attrs = lambda i, a: {"source_id": f"p{i}", "target_prefix": collect.PREFIX, "path": [1, collect.ORIGIN_ASN]} if a else {"source_id": f"p{i}", "target_prefix": collect.PREFIX}
             ups = [{"timestamp": int(t0) + 20, "type": "W", "attrs": attrs(i, False)} for i in range(300)]
             # 200 peers announce another path afterwards, their last update is an announcement
@@ -163,7 +195,7 @@ class Main(unittest.TestCase):
             asked.append(hour)
             return {"action": "advertise", "ts": hour.timestamp() + 6}
 
-        def fake_updates(t0):
+        def fake_updates(t0, before=None):
             return [{"timestamp": int(t0) + 20, "type": "A",
                      "attrs": {"source_id": f"p{i}", "target_prefix": collect.PREFIX, "path": [1, collect.ORIGIN_ASN]}} for i in range(300)]
 
@@ -175,6 +207,50 @@ class Main(unittest.TestCase):
         self.assertEqual(sorted(rows), [(first + timedelta(hours=i)).strftime(collect.TIME_FMT) for i in range(3)])
         self.assertFalse(seeded & set(rows))                     # the seeded rows are gone
         self.assertEqual(min(asked), first)
+
+    def _early_announcement_run(self, early_peers):
+        """The last event is an advertise. After T0 only 13 peers send updates, before T0 `early_peers` peers announced."""
+        last = self.last
+        calls = []
+
+        def fake_event(hour):
+            return {"action": "advertise", "ts": hour.timestamp() + 6} if hour == last else None
+
+        def fake_updates(t0, before=None):
+            calls.append(before)
+            ann = lambda i, off: {"timestamp": int(t0) + off, "type": "A",
+                                  "attrs": {"source_id": f"p{i}", "target_prefix": collect.PREFIX, "path": [1, collect.ORIGIN_ASN]}}
+            ups = [ann(i, 20) for i in range(13)]
+            if before:                                              # the extra request for the time before T0
+                ups += [ann(i, -130) for i in range(early_peers)]
+            return ups
+
+        with mock.patch.object(collect, "BACKFILL_DAYS", 1), \
+                mock.patch.object(collect, "fetch_event", fake_event), \
+                mock.patch.object(collect, "fetch_updates", fake_updates):
+            collect.main()
+        return last.strftime(collect.TIME_FMT), calls
+
+    def test_route_announced_before_t0_is_recorded_as_anomaly_and_not_retried(self):
+        key, calls = self._early_announcement_run(early_peers=300)
+        self.assertNotIn(key, collect.load_rows())
+        a = collect.load_anomalies()[key]
+        self.assertEqual((a["kind"], a["peers"], a["median"]), ("announced-before-t0", "300", "-130"))
+        self.assertIn(collect.PRE_WINDOW, calls)
+        with mock.patch.object(collect, "BACKFILL_DAYS", 1), mock.patch.object(collect, "fetch_event", side_effect=AssertionError("asked again")) as fe:
+            collect.main()                                           # a second run does not look at the event again
+        self.assertNotIn(key, [c.args[0].strftime(collect.TIME_FMT) for c in fe.call_args_list if c.args and hasattr(c.args[0], "strftime")])
+
+    def test_missing_ris_data_is_still_retried_not_an_anomaly(self):
+        key, _ = self._early_announcement_run(early_peers=20)       # too few peers before T0 as well
+        self.assertNotIn(key, collect.load_rows())
+        self.assertNotIn(key, collect.load_anomalies())
+
+    def test_recompute_starts_with_an_empty_anomaly_file(self):
+        collect.save_anomalies({"2020-01-01T00:00:00Z": {f: "x" for f in collect.ANOMALY_FIELDS}})
+        with mock.patch.object(collect, "FIRST_EVENT", self.last), mock.patch.object(collect, "fetch_event", return_value=None):
+            collect.main(recompute=True)
+        self.assertEqual(collect.load_anomalies(), {})
 
     def test_missing_event_file_is_ignored(self):
         key = self.last.strftime(collect.TIME_FMT)

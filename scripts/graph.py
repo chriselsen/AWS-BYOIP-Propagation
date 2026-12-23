@@ -44,12 +44,7 @@ def read_rows(path):
 
 
 ANOMALY_COLOR = "#c0392b"
-ANOMALY_LABELS = {
-    "announced-before-t0": "route already announced before the API call (not measured)",
-    "withdrawn-before-t0": "route already withdrawn before the API call (not measured)",
-    "partly-announced-before-t0": "many peers had the route before the API call (left out)",
-    "partly-withdrawn-before-t0": "many peers had withdrawn before the API call (left out)",
-}
+ANOMALY_LABEL = "data issue (event not or only partly measured)"   # the exact reason is in data/anomalies.csv, not in the graph
 
 
 def read_anomalies(path):
@@ -74,10 +69,8 @@ def demo_anomalies(days):
 def mark_anomalies(ax, anomalies, action):
     """A dotted line and a marker at the bottom of the panel for each event that could not be measured (or only partly)."""
     mine = [a for a in anomalies if a["action"] == action]
-    labelled = set()
-    for a in mine:
-        label = None if a["kind"] in labelled else ANOMALY_LABELS.get(a["kind"], a["kind"])   # one legend entry per kind
-        labelled.add(a["kind"])
+    for i, a in enumerate(mine):
+        label = ANOMALY_LABEL if i == 0 else None                  # one legend entry, whatever the kinds are
         ax.axvline(a["time"], color=ANOMALY_COLOR, ls=":", lw=1.2, zorder=1)
         ax.plot([a["time"]], [0.05], ls="none", marker="X", ms=8, color=ANOMALY_COLOR, zorder=5,
                 transform=ax.get_xaxis_transform(), clip_on=False, label=label)
@@ -183,9 +176,10 @@ def draw(rows, days, out, demo=False, anomalies=()):
         else:
             ax.text(0.5, 0.5, "No data yet", transform=ax.transAxes, ha="center", va="center", color="#7f7f7f")
             set_log_axis(ax, [])
-        mark_anomalies(ax, anomalies, action)
+        marked = mark_anomalies(ax, anomalies, action)
         if ax.get_legend_handles_labels()[0]:
-            ax.legend(loc="upper right", fontsize=8, ncol=2, frameon=False)
+            # with a marked event the legend gets a white background, so the dotted lines do not run through the text
+            ax.legend(loc="upper right", fontsize=8, ncol=2, frameon=marked, facecolor="white", edgecolor="none", framealpha=0.9)
         ax.set_title(TITLES[action], fontsize=10, loc="left")
 
     ax = axes[2]
@@ -283,7 +277,7 @@ def draw_daily(rows, days, out, demo=False, anomalies=()):
                width=0.4, fill=False, edgecolor=COLORS[action], hatch="////", linewidth=1)
     ax.set_ylabel("events")
     ax.set_ylim(0, 13.5)
-    ax.set_title("Events per day (12 per action when complete, the first and the current day are partial, hatched: not measured)", fontsize=10, loc="left")
+    ax.set_title("Events per day (12 per action when complete, the first and the current day are partial, hatched: data issue)", fontsize=10, loc="left")
     ax.grid(axis="y", color="#dddddd")
 
     axes[2].set_xlim(datetime.combine(first_day, datetime.min.time()) - timedelta(days=0.6), end.replace(tzinfo=None) + timedelta(days=0.6))

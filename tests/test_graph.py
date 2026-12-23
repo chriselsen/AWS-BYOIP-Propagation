@@ -2,7 +2,7 @@ import sys
 import tempfile
 import unittest
 import warnings
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -108,6 +108,42 @@ class AxisTests(unittest.TestCase):
         self.assertGreater(lo, 300)                                              # does not start at 0
         self.assertLess(hi - lo, 20)
         self.assertEqual(len(f.axes[2].lines), 2)                                # one line per action
+
+
+class AnomalyTests(unittest.TestCase):
+    def anomaly(self, day=14, action="advertise", kind="announced-before-t0"):
+        return {"time": datetime(2026, 12, day, 22, tzinfo=timezone.utc), "action": action, "kind": kind, "peers": 330,
+                "first": -132.0, "median": -131.0, "last": -25.0}
+
+    def test_read_anomalies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.csv"
+            self.assertEqual(graph.read_anomalies(path), [])                         # no file is fine
+            path.write_text("event_time,action,t0,kind,peers,first,median,last\n"
+                            "2026-12-21T22:00:00Z,advertise,1797890406.55,announced-before-t0,330,-132,-131,-25\n")
+            a = graph.read_anomalies(path)
+            self.assertEqual((a[0]["action"], a[0]["kind"], a[0]["peers"], a[0]["median"]), ("advertise", "announced-before-t0", 330, -131.0))
+
+    def test_graph_marks_the_anomaly_in_the_matching_panel_with_a_legend_entry(self):
+        rows = [row(14, h, "advertise", 30) for h in (0, 2, 4)] + [row(14, h, "withdraw", 200) for h in (1, 3)]
+        with tempfile.TemporaryDirectory() as tmp, warnings.catch_warnings():
+            warnings.simplefilter("error")
+            f = graph.draw(rows, 7, Path(tmp) / "g.png", anomalies=[self.anomaly()])
+        self.addCleanup(plt.close, f)
+        legends = [[t.get_text() for t in ax.get_legend().get_texts()] for ax in f.axes[:2]]
+        self.assertTrue(any("not measured" in t for t in legends[0]))                # advertise panel
+        self.assertFalse(any("not measured" in t for t in legends[1]))               # not the withdraw panel
+
+    def test_daily_graph_shows_not_measured_events_hatched(self):
+        now = datetime.now(timezone.utc)
+        rows = [{"time": now.replace(hour=h, minute=0, second=0, microsecond=0) - timedelta(days=1), "action": "advertise", "peers": 330,
+                 "min": 1.0, "p5": 2.0, "median": 30.0, "p95": 80.0, "max": 99.0} for h in (0, 2, 4)]
+        an = dict(self.anomaly(), time=now - timedelta(days=1))
+        with tempfile.TemporaryDirectory() as tmp, warnings.catch_warnings():
+            warnings.simplefilter("error")
+            f = graph.draw_daily(rows, 30, Path(tmp) / "g.png", anomalies=[an])
+        self.addCleanup(plt.close, f)
+        self.assertTrue(any(p.get_hatch() for p in f.axes[2].patches))               # a hatched bar on top of the 3 events
 
 
 if __name__ == "__main__":

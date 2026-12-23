@@ -10,6 +10,8 @@ For every announce/withdraw event written by the Lambda (see backend/), this scr
 
 Events that are already in the CSV are skipped, so the script can be re-run at any time.
 With --recompute the CSV is rebuilt from the first event on.
+Events whose change was already visible to most peers before the AWS API call (T0) are not measurements:
+they are recorded in data/anomalies.csv instead of being retried forever.
 RIPEstat publishes RIS data with a delay of several hours, so only events older than
 LAG_HOURS are processed. Events for which RIPEstat returns no data yet are retried on the
 next run until they fall out of the BACKFILL_DAYS window.
@@ -48,6 +50,10 @@ WINDOW_AFTER = 3300    # seconds after T0 that count towards convergence: withdr
 
 CSV_PATH = Path(__file__).resolve().parent.parent / "data" / "propagation.csv"
 FIELDS = ["event_time", "action", "t0", "peers", "unconverged", "min", "p5", "median", "p95", "max"]
+# Events whose change was already visible before the AWS API call (no propagation to measure afterwards)
+ANOMALIES_PATH = Path(__file__).resolve().parent.parent / "data" / "anomalies.csv"
+ANOMALY_FIELDS = ["event_time", "action", "t0", "kind", "peers", "first", "median", "last"]
+PRE_WINDOW = 600       # seconds before T0 that are searched for an announcement / withdrawal that came too early
 TIME_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -84,8 +90,8 @@ def fetch_event(hour):
     return r.json() if r is not None else None
 
 
-def fetch_updates(t0):
-    start = datetime.fromtimestamp(t0 - WINDOW_BEFORE, timezone.utc)
+def fetch_updates(t0, before=WINDOW_BEFORE):
+    start = datetime.fromtimestamp(t0 - before, timezone.utc)
     end = datetime.fromtimestamp(t0 + WINDOW_AFTER, timezone.utc)
     r = http_get(RIPESTAT_URL, params={
         "resource": PREFIX,
@@ -147,6 +153,49 @@ def recent_peer_median(rows, n=48):
     return percentile(peers, 50) if len(peers) >= 6 else None
 
 
+def early_changes(action, t0, updates):
+    """Peers that already saw the change of this event before T0, the time of the AWS API call.
+    advertise: announcements of the prefix with origin AS213151, withdraw: withdrawals, both in the PRE_WINDOW before T0.
+    Returns {"peers", "first", "median", "last"} (seconds relative to T0, negative), or None if there is none."""
+    letter = "A" if action == "advertise" else "W"
+    first_by_peer = {}
+    for u in updates:
+        attrs = u.get("attrs", {})
+        ts = u["timestamp"]
+        if attrs.get("target_prefix") != PREFIX or u["type"] != letter or not (t0 - PRE_WINDOW <= ts < int(t0)):
+            continue
+        if letter == "A" and (attrs.get("path") or [None])[-1] != ORIGIN_ASN:
+            continue
+        peer = attrs["source_id"]
+        first_by_peer[peer] = min(first_by_peer.get(peer, ts), ts)
+    offsets = sorted(ts - t0 for ts in first_by_peer.values())
+    if not offsets:
+        return None
+    return {"peers": len(offsets), "first": offsets[0], "median": percentile(offsets, 50), "last": offsets[-1]}
+
+
+def anomaly_row(key, event, early):
+    kind = "announced-before-t0" if event["action"] == "advertise" else "withdrawn-before-t0"
+    return {"event_time": key, "action": event["action"], "t0": f"{float(event['ts']):.2f}", "kind": kind,
+            "peers": early["peers"], "first": f"{early['first']:.0f}", "median": f"{early['median']:.0f}", "last": f"{early['last']:.0f}"}
+
+
+def load_anomalies():
+    if not ANOMALIES_PATH.exists():
+        return {}
+    with ANOMALIES_PATH.open(newline="") as f:
+        return {row["event_time"]: row for row in csv.DictReader(f)}
+
+
+def save_anomalies(anomalies):
+    ANOMALIES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with ANOMALIES_PATH.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=ANOMALY_FIELDS, lineterminator="\n")
+        w.writeheader()
+        for key in sorted(anomalies):
+            w.writerow(anomalies[key])
+
+
 def load_rows():
     if not CSV_PATH.exists():
         return {}
@@ -167,38 +216,48 @@ def main(recompute=False):
     """Process all events that are not in the CSV yet. With recompute=True the CSV is rebuilt from the
     first event on, all stored rows are replaced (for example after a change of the window)."""
     rows = {} if recompute else load_rows()
+    anomalies = {} if recompute else load_anomalies()
     now = datetime.now(timezone.utc)
     last_hour = (now - timedelta(hours=LAG_HOURS)).replace(minute=0, second=0, microsecond=0)
     hour = FIRST_EVENT if recompute else max((now - timedelta(days=BACKFILL_DAYS)).replace(minute=0, second=0, microsecond=0), FIRST_EVENT)
-
     added = errors = missing = 0
     while hour <= last_hour:
         key = hour.strftime(TIME_FMT)
-        if key not in rows:
+        if key not in rows and key not in anomalies:
             try:
                 event = fetch_event(hour)
                 if event is None:
                     missing += 1
                 else:
-                    delays, unconverged = compute_delays(event["action"], float(event["ts"]), fetch_updates(float(event["ts"])))
+                    t0, action = float(event["ts"]), event["action"]
+                    delays, unconverged = compute_delays(action, t0, fetch_updates(t0))
                     typical = recent_peer_median(rows)
                     seen = len(delays) + unconverged       # peers that sent any update, whether they converged or not
-                    if delays and typical and seen < MIN_PEER_RATIO * typical:
-                        print(f"{key}: only {seen} peers sent updates (usually {typical:.0f}), RIS data incomplete, will retry")
+                    if typical and seen < MIN_PEER_RATIO * typical:
+                        # Either RIPEstat does not have the data yet, or the change was already visible before the API call
+                        early = early_changes(action, t0, fetch_updates(t0, before=PRE_WINDOW))
+                        if early and early["peers"] >= MIN_PEER_RATIO * typical:
+                            anomalies[key] = anomaly_row(key, event, early)
+                            print(f"{key}: {anomalies[key]['kind']}: {early['peers']} peers, first {early['first']:+.0f} s, "
+                                  f"median {early['median']:+.0f} s, last {early['last']:+.0f} s relative to T0, recorded as anomaly")
+                        elif delays:
+                            print(f"{key}: only {seen} peers sent updates (usually {typical:.0f}), RIS data incomplete, will retry")
+                        else:
+                            print(f"{key}: no RIS data yet, will retry")
                     elif delays:
                         rows[key] = summarize(event, delays, unconverged)
                         added += 1
                         note = f" unconverged={unconverged}" if unconverged else ""
-                        print(f"{key}: {event['action']} peers={len(delays)}{note} median={rows[key]['median']}s")
+                        print(f"{key}: {action} peers={len(delays)}{note} median={rows[key]['median']}s")
                     else:
                         print(f"{key}: no RIS data yet, will retry")
             except Exception as e:  # keep going so one bad hour does not block the rest
                 errors += 1
                 print(f"::warning::{key}: {e}")
         hour += timedelta(hours=1)
-
     save_rows(rows)
-    print(f"added {added} events, {missing} hours without event file, {errors} errors, {len(rows)} total")
+    save_anomalies(anomalies)
+    print(f"added {added} events, {len(anomalies)} anomalies, {missing} hours without event file, {errors} errors, {len(rows)} total")
 
 
 if __name__ == "__main__":

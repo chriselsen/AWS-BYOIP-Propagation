@@ -19,7 +19,7 @@ The graph is rebuilt automatically every 3 hours from the RIPE RIS data of the m
 
 The newest point is usually 4 to 8 hours old: the collector waits 4 hours until RIPEstat has published the RIS data of an event, and a scheduled run can start up to about 90 minutes late.
 
-The numbers behind the graph, including the slowest peer per event, are in [data/propagation.csv](data/propagation.csv). See [How the graphs are calculated](#how-the-graphs-are-calculated) for the method and its limits.
+The numbers behind the graph, including the slowest peer per event, are in [data/propagation.csv](data/propagation.csv). Events that could not be measured are in [data/anomalies.csv](data/anomalies.csv) and are marked in the graph (see below). See [How the graphs are calculated](#how-the-graphs-are-calculated) for the method and its limits.
 
 ### Last 30 days, one point per day
 ![](https://raw.githubusercontent.com/chriselsen/AWS-BYOIP-Propagation/graphs/daily-propagation.png)
@@ -116,6 +116,8 @@ How it works:
 1. The Lambda writes a permanent record of each event, including the exact timestamp T0, to `events/<aws-region>/<YYYY-MM-DDTHH>.json` next to the status page.
 2. [scripts/collect.py](scripts/collect.py) reads events that are not yet in the CSV and requests the BGP updates for the prefix from [RIPEstat](https://stat.ripe.net/docs/02.data-api/bgp-updates.html) for the 55 minutes after T0. RIPEstat publishes RIS data with a delay of a few hours, so events younger than 4 hours are skipped, as are events with far fewer peers than usual.
 3. Per RIS peer, the delay for an advertise is the first announcement after T0. For a withdraw it is the last update after T0, which has to be a withdrawal. Peers that still announce a path at the end of the window are counted as unconverged in the CSV. An event is only skipped (and retried) if very few peers sent any update at all, which means that RIPEstat does not have the data yet. A slow event is stored with its real numbers.
+
+   Some events cannot be measured at all: sometimes most RIS peers already see the change **before** the AWS API call, for example the 2026-12-21 22:00 advertise, where 330 peers got the route about 2 minutes before the Lambda called `AdvertiseByoipCidr`. Nothing propagates after the call, so there is no delay to measure. If at least half of the usual peers saw the change in the 10 minutes before T0, the collector writes the event to `data/anomalies.csv` (peers, and the time of the first, the median and the last peer relative to T0, in seconds) instead of retrying it forever. The graph marks it with a red cross and a dotted line, and the daily graph counts it hatched in the events per day. Why AWS announced early is not known.
 4. [scripts/graph.py](scripts/graph.py) draws the last 7 days with one point per event, and with `--daily` the last 30 days with one point per UTC day. Use "Run workflow" in the Actions tab to change the number of days of either graph.
 
 RIPEstat timestamps have a resolution of 1 second, so these hourly numbers are coarser than the histogram above, which was made from RIS Live data.
@@ -133,3 +135,4 @@ You might ask: "What about IPv4 or peers that don't support IPv6?" or "Can you a
 * **2026-12-15:** The RIS Live script reads T0 from the event record, prints the delay of every peer with a summary, can write a CSV file and reconnects when the connection drops.
 * **2026-12-16:** The collector looks 55 minutes (was 20) after each event, because some withdrawals take almost an hour, and no longer skips slow events as incomplete. The workflow can rebuild the CSV (input `recompute`). The RIS Live script listens 55 minutes after a withdraw.
 * **2026-12-16:** The graphs use logarithmic axes for the times, because single very slow withdrawals flattened the rest, and the peers panel shows the numbers zoomed in.
+* **2026-12-23:** Events whose change was already visible before the AWS API call are recorded in `data/anomalies.csv` and marked in the graphs, instead of leaving an unexplained gap.

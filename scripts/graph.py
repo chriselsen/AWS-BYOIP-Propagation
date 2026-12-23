@@ -47,6 +47,8 @@ ANOMALY_COLOR = "#c0392b"
 ANOMALY_LABELS = {
     "announced-before-t0": "route already announced before the API call (not measured)",
     "withdrawn-before-t0": "route already withdrawn before the API call (not measured)",
+    "partly-announced-before-t0": "many peers had the route before the API call (left out)",
+    "partly-withdrawn-before-t0": "many peers had withdrawn before the API call (left out)",
 }
 
 
@@ -70,10 +72,12 @@ def demo_anomalies(days):
 
 
 def mark_anomalies(ax, anomalies, action):
-    """A dotted line and a marker at the bottom of the panel for each event that could not be measured."""
+    """A dotted line and a marker at the bottom of the panel for each event that could not be measured (or only partly)."""
     mine = [a for a in anomalies if a["action"] == action]
-    for i, a in enumerate(mine):
-        label = ANOMALY_LABELS.get(a["kind"], a["kind"]) if i == 0 else None
+    labelled = set()
+    for a in mine:
+        label = None if a["kind"] in labelled else ANOMALY_LABELS.get(a["kind"], a["kind"])   # one legend entry per kind
+        labelled.add(a["kind"])
         ax.axvline(a["time"], color=ANOMALY_COLOR, ls=":", lw=1.2, zorder=1)
         ax.plot([a["time"]], [0.05], ls="none", marker="X", ms=8, color=ANOMALY_COLOR, zorder=5,
                 transform=ax.get_xaxis_transform(), clip_on=False, label=label)
@@ -269,10 +273,10 @@ def draw_daily(rows, days, out, demo=False, anomalies=()):
         st = daily_stats(rows, action)
         day_x = lambda d: mdates.date2num(datetime.combine(d, datetime.min.time())) + offset
         ax.bar([day_x(x["day"]) for x in st], [x["events"] for x in st], width=0.4, color=COLORS[action])
-        # events that could not be measured stand on top of the measured ones, hatched
+        # events that could not be measured stand on top of the measured ones, hatched (partly measured events are counted already)
         counts = {}
         for a in anomalies:
-            if a["action"] == action and a["time"].date() >= first_day:
+            if a["action"] == action and a["time"].date() >= first_day and not a["kind"].startswith("partly-"):
                 counts[a["time"].date()] = counts.get(a["time"].date(), 0) + 1
         measured = {x["day"]: x["events"] for x in st}
         ax.bar([day_x(d) for d in counts], list(counts.values()), bottom=[measured.get(d, 0) for d in counts],

@@ -33,6 +33,8 @@ jobs:
       RECOMPUTE: ${{ inputs.recompute || 'false' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: main   # not the commit that was current when the run was triggered: a run that waited for another one (concurrency) would push on top of stale data and be rejected
 
       - uses: actions/setup-python@v7
         with:

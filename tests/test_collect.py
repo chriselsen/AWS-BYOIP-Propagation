@@ -101,11 +101,42 @@ class EarlyChanges(unittest.TestCase):
     def test_anomaly_file_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(collect, "ANOMALIES_PATH", Path(tmp) / "a.csv"):
             event = {"action": "advertise", "ts": T0}
-            row = collect.anomaly_row("2026-12-21T22:00:00Z", event, {"peers": 330, "first": -132.4, "median": -130.6, "last": -24.9})
+            row = collect.anomaly_row("2026-12-21T22:00:00Z", event, {"peers": 330, "first": -132.4, "median": -130.6, "last": -24.9}, partly=False)
             collect.save_anomalies({row["event_time"]: row})
             back = collect.load_anomalies()
             self.assertEqual(back["2026-12-21T22:00:00Z"]["kind"], "announced-before-t0")
             self.assertEqual((back["2026-12-21T22:00:00Z"]["peers"], back["2026-12-21T22:00:00Z"]["median"]), ("330", "-131"))
+    def test_partly_kinds(self):
+        early = {"peers": 154, "first": -287.0, "median": -250.0, "last": -5.0}
+        self.assertEqual(collect.anomaly_row("k", {"action": "advertise", "ts": T0}, early, partly=True)["kind"], "partly-announced-before-t0")
+        self.assertEqual(collect.anomaly_row("k", {"action": "withdraw", "ts": T0}, early, partly=True)["kind"], "partly-withdrawn-before-t0")
+    def test_only_the_given_peers_are_counted(self):
+        ups = [upd("a", "A", -130), upd("b", "A", -100), upd("c", "A", -25)]
+        e = collect.early_changes("advertise", T0, ups, peers={"a", "b"})
+        self.assertEqual(e["peers"], 2)
+class AlreadyInTargetState(unittest.TestCase):
+    def test_latest_update_before_t0_decides(self):
+        ups = [upd("a", "A", -100),                                    # announced
+               upd("b", "A", -200), upd("b", "W", -100),               # announced, then withdrawn again
+               upd("c", "W", -200), upd("c", "A", -100),               # withdrawn, then announced
+               upd("d", "A", -100, path=[64500, 64501]),               # other origin AS
+               upd("e", "A", -700),                                    # before the 10 minute window
+               upd("f", "A", 5)]                                       # after T0
+        self.assertEqual(collect.already_in_target_state("advertise", T0, ups), {"a", "c"})
+        self.assertEqual(collect.already_in_target_state("withdraw", T0, ups), {"b"})
+    def test_those_peers_can_be_left_out_of_the_delays(self):
+        ups = [upd("a", "A", -100), upd("a", "A", 700),              # only a path change after T0
+               upd("b", "A", 30)]
+        skip = collect.already_in_target_state("advertise", T0, ups)
+        d, _ = collect.compute_delays("advertise", T0, ups, skip=skip)
+        self.assertEqual(d, [int(T0) + 30 - T0])
+        self.assertEqual(len(collect.compute_delays("advertise", T0, ups)[0]), 2)
+    def test_end_of_the_window_can_be_moved_forward_but_not_back(self):
+        ups = [upd("a", "W", 40), upd("a", "A", 3000), upd("b", "W", 3200)]
+        d, unconverged = collect.compute_delays("withdraw", T0, ups, end=int(T0) + 2000)
+        self.assertEqual((len(d), unconverged), (1, 0))                # the announcement at 3000 s is outside, b is outside
+        d, unconverged = collect.compute_delays("withdraw", T0, ups, end=int(T0) + 10_000)
+        self.assertEqual((len(d), unconverged), (1, 1))                # capped at WINDOW_AFTER: a is unconverged, b converged
 
 
 class PeerMedian(unittest.TestCase):
@@ -130,7 +161,13 @@ class Main(unittest.TestCase):
         self.addCleanup(patch2.stop)
         self.addCleanup(self.tmp.cleanup)
         now = datetime.now(timezone.utc)
-        self.last = (now - timedelta(hours=collect.LAG_HOURS)).replace(minute=0, second=0, microsecond=0)
+        lag = collect.LAG_HOURS
+        if (now - timedelta(hours=lag)).hour % 2:          # the last hour that is old enough is an advertise
+            lag += 1
+        patch3 = mock.patch.object(collect, "LAG_HOURS", lag)
+        patch3.start()
+        self.addCleanup(patch3.stop)
+        self.last = (now - timedelta(hours=lag)).replace(minute=0, second=0, microsecond=0)
         # enough stored history so that the incomplete-data check is active
         rows = {}
         for i in range(8):
@@ -167,7 +204,7 @@ class Main(unittest.TestCase):
 
     def test_slow_event_with_many_unconverged_peers_is_stored(self):
         """A withdraw that takes very long is real data, not an incomplete RIPEstat result."""
-        last = self.last
+        last = self.last - timedelta(hours=1)          # a withdraw is processed when the hour after it is old enough
 
         def fake_event(hour):
             return {"action": "withdraw", "ts": hour.timestamp() + 6} if hour == last else None
@@ -241,6 +278,76 @@ class Main(unittest.TestCase):
             collect.main()                                           # a second run does not look at the event again
         self.assertNotIn(key, [c.args[0].strftime(collect.TIME_FMT) for c in fe.call_args_list if c.args and hasattr(c.args[0], "strftime")])
 
+    def _run_with(self, events, updates):
+        """events: {hour: action}, updates: function(t0, before) -> list. Returns the stored rows."""
+        def fake_event(hour):
+            return {"action": events[hour], "ts": hour.timestamp() + 6} if hour in events else None
+        with mock.patch.object(collect, "BACKFILL_DAYS", 1), \
+                mock.patch.object(collect, "fetch_event", fake_event), \
+                mock.patch.object(collect, "fetch_updates", updates):
+            collect.main()
+        return collect.load_rows()
+    @staticmethod
+    def _a(i, t, off, kind="A"):
+        return {"timestamp": int(t) + off, "type": kind,
+                "attrs": {"source_id": f"p{i}", "target_prefix": collect.PREFIX, "path": [1, collect.ORIGIN_ASN]}}
+    def test_half_of_the_peers_announced_early_are_left_out_and_recorded_as_partly(self):
+        a = self._a
+        def updates(t0, before=None):
+            ups = [a(i, t0, -100) for i in range(120)]                    # already announced before T0
+            ups += [a(i, t0, 700) for i in range(120)]                    # a path change after T0, no delay to measure
+            ups += [a(i, t0, 40) for i in range(120, 300)]                # the others converge in 40 s
+            return ups
+        rows = self._run_with({self.last: "advertise"}, updates)
+        key = self.last.strftime(collect.TIME_FMT)
+        self.assertEqual((rows[key]["peers"], rows[key]["max"]), ("180", "40.0"))
+        an = collect.load_anomalies()[key]
+        self.assertEqual((an["kind"], an["peers"], an["first"]), ("partly-announced-before-t0", "120", "-100"))
+    def test_few_early_peers_are_no_anomaly(self):
+        a = self._a
+        def updates(t0, before=None):
+            return [a(i, t0, -100) for i in range(collect.MIN_EARLY_PEERS - 1)] + [a(i, t0, 40) for i in range(300)]
+        self._run_with({self.last: "advertise"}, updates)
+        self.assertEqual(collect.load_anomalies(), {})
+    def test_slightly_incomplete_data_is_retried_for_a_day_then_stored(self):
+        a = self._a
+        def updates(t0, before=None):
+            return [a(i, t0, 40) for i in range(250)]                      # 250 of 300 peers = 83 %
+        key = self.last.strftime(collect.TIME_FMT)
+        self.assertNotIn(key, self._run_with({self.last: "advertise"}, updates))
+        old = self.last - timedelta(hours=collect.RETRY_HOURS + 2)
+        def fake_event(hour):
+            return {"action": "advertise", "ts": hour.timestamp() + 6} if hour == old else None
+        with mock.patch.object(collect, "BACKFILL_DAYS", 3), \
+                mock.patch.object(collect, "fetch_event", fake_event), \
+                mock.patch.object(collect, "fetch_updates", updates):
+            collect.main()
+        self.assertEqual(collect.load_rows()[old.strftime(collect.TIME_FMT)]["peers"], "250")
+    def test_withdraw_window_ends_where_the_early_burst_of_the_next_advertise_starts(self):
+        a = self._a
+        w_hour = self.last - timedelta(hours=1)
+        w_t0 = w_hour.timestamp() + 6
+        adv_t0 = self.last.timestamp() + 6
+        def updates(t0, before=None):
+            if int(t0) == int(adv_t0):                                     # all peers announce again 400 s before the advertise
+                return [a(i, t0, -400) for i in range(300)]
+            ups = [a(i, t0, 60, "W") for i in range(300)]                  # all peers withdraw after 60 s
+            ups += [a(i, w_t0, adv_t0 - w_t0 - 400) for i in range(300)]   # the burst, inside the 55 minute window
+            return ups
+        rows = self._run_with({w_hour: "withdraw", self.last: "advertise"}, updates)
+        row = rows[w_hour.strftime(collect.TIME_FMT)]
+        self.assertEqual((row["peers"], row["unconverged"], row["median"]), ("300", "0", "60.0"))
+    def test_withdraw_waits_until_the_next_hour_is_old_enough(self):
+        w_hour = self.last
+        def updates(t0, before=None):
+            return [self._a(i, t0, 60, "W") for i in range(300)]
+        def fake_event(hour):
+            return {"action": "withdraw", "ts": hour.timestamp() + 6} if hour == w_hour else None
+        with mock.patch.object(collect, "BACKFILL_DAYS", 1), \
+                mock.patch.object(collect, "fetch_event", fake_event), \
+                mock.patch.object(collect, "fetch_updates", updates):
+            collect.main()
+        self.assertNotIn(w_hour.strftime(collect.TIME_FMT), collect.load_rows())
     def test_missing_ris_data_is_still_retried_not_an_anomaly(self):
         key, _ = self._early_announcement_run(early_peers=20)       # too few peers before T0 as well
         self.assertNotIn(key, collect.load_rows())

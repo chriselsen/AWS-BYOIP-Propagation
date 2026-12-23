@@ -10,19 +10,23 @@ For every announce/withdraw event written by the Lambda (see backend/), this scr
 
 Events that are already in the CSV are skipped, so the script can be re-run at any time.
 With --recompute the CSV is rebuilt from the first event on.
-Events whose change was already visible to most peers before the AWS API call (T0) are not measurements:
-they are recorded in data/anomalies.csv instead of being retried forever.
+Peers that already had the change before T0 (the time of the AWS API call) cannot be measured and are left out.
+If that is most of the peers, the event is not a measurement: it is recorded in data/anomalies.csv instead of
+being retried forever. If it is at least MIN_EARLY_PEERS peers, the row is kept (without them) and the event is
+recorded in data/anomalies.csv as partly announced / withdrawn before T0.
 RIPEstat publishes RIS data with a delay of several hours, so only events older than
-LAG_HOURS are processed. Events for which RIPEstat returns no data yet are retried on the
-next run until they fall out of the BACKFILL_DAYS window.
-
+LAG_HOURS are processed (withdraws one hour more, see below). Events for which RIPEstat returns no data yet,
+or only part of it, are retried on the next run until they fall out of the BACKFILL_DAYS window (RETRY_HOURS
+for slightly incomplete data).
 Delay definition per peer (RIPEstat timestamps have 1 second resolution):
   advertise: first announcement (A) for the prefix with origin AS213151 at or after T0.
   withdraw:  last update for the prefix within the window; counted only if it is a
              withdrawal (W). Peers whose last update is still an announcement are
              counted in the "unconverged" column.
-The window is 55 minutes after T0. An event is skipped as "incomplete" only if few peers sent
-any update at all, a slow event with many unconverged peers is stored with its real numbers.
+The window is 55 minutes after T0. If the advertise one hour later was announced early, the window of the
+withdraw ends where that early burst starts, otherwise the burst would count as peers that did not withdraw.
+An event is skipped as "incomplete" only if few peers sent any update at all, a slow event with many unconverged
+peers is stored with its real numbers.
 """
 import csv
 import os
@@ -41,7 +45,10 @@ EVENT_REGION = os.environ.get("EVENT_REGION", "us-east-1")  # AWS region the Lam
 RIPESTAT_URL = "https://stat.ripe.net/data/bgp-updates/data.json"
 
 LAG_HOURS = 4          # do not process events younger than this (RIPEstat ingestion delay)
-MIN_PEER_RATIO = 0.5   # skip an event if fewer peers than this share of the recent median sent any update (partial data)
+MIN_PEER_RATIO = 0.5   # no row if fewer peers than this share of the recent median sent any update (no or very partial data), retried until BACKFILL_DAYS
+GOOD_PEER_RATIO = 0.9  # fewer peers than this share (RIPEstat still misses some collectors): retried for RETRY_HOURS, then stored as it is
+RETRY_HOURS = 24       # how long (after LAG_HOURS) an event with GOOD_PEER_RATIO > peers >= MIN_PEER_RATIO is retried
+MIN_EARLY_PEERS = 20   # this many peers already in the target state at T0: the event is recorded as an anomaly
 BACKFILL_DAYS = 14     # how far back to look for events that are not in the CSV yet
 FIRST_EVENT = datetime(2026, 12, 14, 5, tzinfo=timezone.utc)  # first hour with an event record, nothing exists before
 WINDOW_BEFORE = 60     # seconds before T0 to request from RIPEstat
@@ -102,13 +109,38 @@ def fetch_updates(t0, before=WINDOW_BEFORE):
     return r.json()["data"]["updates"]
 
 
-def compute_delays(action, t0, updates):
-    """Return (list of per-peer delays in seconds, number of unconverged peers)."""
+def last_update_before(t0, updates, window=PRE_WINDOW):
+    """Latest update per peer in the `window` seconds before T0 (a withdrawal wins a tie within one second)."""
+    last = {}
+    for u in updates:
+        attrs = u.get("attrs", {})
+        ts = u["timestamp"]
+        if attrs.get("target_prefix") != PREFIX or not (t0 - window <= ts < int(t0)):
+            continue
+        if u["type"] == "A" and (attrs.get("path") or [None])[-1] != ORIGIN_ASN:
+            continue
+        peer = attrs["source_id"]
+        if peer not in last or (ts, u["type"] == "W") > (last[peer]["timestamp"], last[peer]["type"] == "W"):
+            last[peer] = u
+    return last
+
+
+def already_in_target_state(action, t0, updates):
+    """Peers whose latest update before T0 already is the result of this event: an announcement for an advertise,
+    a withdrawal for a withdraw. Their delay after T0 cannot be measured (later updates are only path changes)."""
+    letter = "A" if action == "advertise" else "W"
+    return {peer for peer, u in last_update_before(t0, updates).items() if u["type"] == letter}
+
+
+def compute_delays(action, t0, updates, skip=(), end=None):
+    """Return (list of per-peer delays in seconds, number of unconverged peers).
+    Peers in `skip` are ignored, `end` (a timestamp, default T0 + WINDOW_AFTER) is the last second that counts."""
+    end = t0 + WINDOW_AFTER if end is None else min(end, t0 + WINDOW_AFTER)
     by_peer = defaultdict(list)
     for u in updates:
         attrs = u.get("attrs", {})
         ts = u["timestamp"]
-        if attrs.get("target_prefix") != PREFIX or ts < int(t0) or ts > t0 + WINDOW_AFTER:
+        if attrs.get("target_prefix") != PREFIX or ts < int(t0) or ts > end or attrs["source_id"] in skip:
             continue
         by_peer[attrs["source_id"]].append(u)
 
@@ -153,9 +185,9 @@ def recent_peer_median(rows, n=48):
     return percentile(peers, 50) if len(peers) >= 6 else None
 
 
-def early_changes(action, t0, updates):
-    """Peers that already saw the change of this event before T0, the time of the AWS API call.
-    advertise: announcements of the prefix with origin AS213151, withdraw: withdrawals, both in the PRE_WINDOW before T0.
+def early_changes(action, t0, updates, peers=None):
+    """When the peers that already saw the change of this event before T0 (the time of the AWS API call) got it:
+    the first announcement (advertise) or withdrawal (withdraw) of each peer in the PRE_WINDOW before T0, only for `peers` if given.
     Returns {"peers", "first", "median", "last"} (seconds relative to T0, negative), or None if there is none."""
     letter = "A" if action == "advertise" else "W"
     first_by_peer = {}
@@ -167,17 +199,36 @@ def early_changes(action, t0, updates):
         if letter == "A" and (attrs.get("path") or [None])[-1] != ORIGIN_ASN:
             continue
         peer = attrs["source_id"]
+        if peers is not None and peer not in peers:
+            continue
         first_by_peer[peer] = min(first_by_peer.get(peer, ts), ts)
     offsets = sorted(ts - t0 for ts in first_by_peer.values())
     if not offsets:
         return None
-    return {"peers": len(offsets), "first": offsets[0], "median": percentile(offsets, 50), "last": offsets[-1]}
+    return {"peers": len(offsets), "first": offsets[0], "median": percentile(offsets, 50), "last": offsets[-1],
+            "p10": percentile(offsets, 10)}
 
 
-def anomaly_row(key, event, early):
+def anomaly_row(key, event, early, partly):
     kind = "announced-before-t0" if event["action"] == "advertise" else "withdrawn-before-t0"
+    if partly:
+        kind = "partly-" + kind
     return {"event_time": key, "action": event["action"], "t0": f"{float(event['ts']):.2f}", "kind": kind,
             "peers": early["peers"], "first": f"{early['first']:.0f}", "median": f"{early['median']:.0f}", "last": f"{early['last']:.0f}"}
+
+
+def next_burst_start(hour):
+    """Timestamp at which the early announcements of the advertise in the following hour begin (a burst that starts
+    before that advertise's T0 and would otherwise look like peers that did not withdraw), or None if there is none."""
+    event = fetch_event(hour + timedelta(hours=1))
+    if event is None or event["action"] != "advertise":
+        return None
+    t0 = float(event["ts"])
+    updates = fetch_updates(t0, before=PRE_WINDOW)
+    early = early_changes("advertise", t0, updates, peers=already_in_target_state("advertise", t0, updates))
+    if early and early["peers"] >= MIN_EARLY_PEERS:
+        return t0 + early["p10"]     # the 10th percentile ignores single peers that only change paths
+    return None
 
 
 def load_anomalies():
@@ -228,23 +279,38 @@ def main(recompute=False):
                 event = fetch_event(hour)
                 if event is None:
                     missing += 1
+                elif event["action"] == "withdraw" and hour + timedelta(hours=1) > last_hour:
+                    pass      # the advertise that follows is not old enough yet, it can cut the window of this withdraw
                 else:
                     t0, action = float(event["ts"]), event["action"]
-                    delays, unconverged = compute_delays(action, t0, fetch_updates(t0))
+                    updates = fetch_updates(t0, before=PRE_WINDOW)
+                    early_peers = already_in_target_state(action, t0, updates)
+                    end = None
+                    if action == "withdraw":
+                        burst = next_burst_start(hour)
+                        end = burst - 1 if burst else None
+                    delays, unconverged = compute_delays(action, t0, updates, skip=early_peers, end=end)
                     typical = recent_peer_median(rows)
-                    seen = len(delays) + unconverged       # peers that sent any update, whether they converged or not
-                    if typical and seen < MIN_PEER_RATIO * typical:
-                        # Either RIPEstat does not have the data yet, or the change was already visible before the API call
-                        early = early_changes(action, t0, fetch_updates(t0, before=PRE_WINDOW))
-                        if early and early["peers"] >= MIN_PEER_RATIO * typical:
-                            anomalies[key] = anomaly_row(key, event, early)
-                            print(f"{key}: {anomalies[key]['kind']}: {early['peers']} peers, first {early['first']:+.0f} s, "
-                                  f"median {early['median']:+.0f} s, last {early['last']:+.0f} s relative to T0, recorded as anomaly")
-                        elif delays:
-                            print(f"{key}: only {seen} peers sent updates (usually {typical:.0f}), RIS data incomplete, will retry")
-                        else:
-                            print(f"{key}: no RIS data yet, will retry")
+                    seen = len(delays) + unconverged + len(early_peers)   # peers that sent any update, whether they converged or not
+                    recent = now - hour < timedelta(hours=LAG_HOURS + RETRY_HOURS)
+                    if not seen:
+                        print(f"{key}: no RIS data yet, will retry")
+                    elif typical and seen < MIN_PEER_RATIO * typical:
+                        print(f"{key}: only {seen} peers sent updates (usually {typical:.0f}), RIS data incomplete, will retry")
+                    elif typical and seen < GOOD_PEER_RATIO * typical and recent:
+                        print(f"{key}: {seen} peers sent updates (usually {typical:.0f}), RIS data may be incomplete, will retry")
+                    elif typical and len(early_peers) >= MIN_PEER_RATIO * typical:
+                        # Most peers had the change before the API call, there is nothing to measure afterwards
+                        early = early_changes(action, t0, updates, peers=early_peers)
+                        anomalies[key] = anomaly_row(key, event, early, partly=False)
+                        print(f"{key}: {anomalies[key]['kind']}: {early['peers']} peers, first {early['first']:+.0f} s, "
+                              f"median {early['median']:+.0f} s, last {early['last']:+.0f} s relative to T0, recorded as anomaly")
                     elif delays:
+                        if len(early_peers) >= MIN_EARLY_PEERS:
+                            early = early_changes(action, t0, updates, peers=early_peers)
+                            anomalies[key] = anomaly_row(key, event, early, partly=True)
+                            print(f"{key}: {anomalies[key]['kind']}: {early['peers']} peers, first {early['first']:+.0f} s, "
+                                  f"median {early['median']:+.0f} s, last {early['last']:+.0f} s relative to T0, they are left out of the row")
                         rows[key] = summarize(event, delays, unconverged)
                         added += 1
                         note = f" unconverged={unconverged}" if unconverged else ""

@@ -131,8 +131,18 @@ class AnomalyTests(unittest.TestCase):
             f = graph.draw(rows, 7, Path(tmp) / "g.png", anomalies=[self.anomaly()])
         self.addCleanup(plt.close, f)
         legends = [[t.get_text() for t in ax.get_legend().get_texts()] for ax in f.axes[:2]]
-        self.assertTrue(any("not measured" in t for t in legends[0]))                # advertise panel
-        self.assertFalse(any("not measured" in t for t in legends[1]))               # not the withdraw panel
+        self.assertTrue(any(t == graph.ANOMALY_LABEL for t in legends[0]))           # advertise panel
+        self.assertFalse(any(t == graph.ANOMALY_LABEL for t in legends[1]))          # not the withdraw panel
+    def test_one_legend_entry_for_all_kinds_and_no_reason_in_the_graph(self):
+        rows = [row(14, h, "advertise", 30) for h in (0, 2, 4)] + [row(14, h, "withdraw", 200) for h in (1, 3)]
+        an = [self.anomaly(14, kind="announced-before-t0"), self.anomaly(15, kind="partly-announced-before-t0")]
+        with tempfile.TemporaryDirectory() as tmp, warnings.catch_warnings():
+            warnings.simplefilter("error")
+            f = graph.draw(rows, 7, Path(tmp) / "g.png", anomalies=an)
+        self.addCleanup(plt.close, f)
+        texts = [t.get_text() for t in f.axes[0].get_legend().get_texts()]
+        self.assertEqual(texts.count(graph.ANOMALY_LABEL), 1)
+        self.assertFalse(any("before the API call" in t for t in texts))
 
     def test_daily_graph_shows_not_measured_events_hatched(self):
         now = datetime.now(timezone.utc)
